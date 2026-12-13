@@ -111,7 +111,9 @@ private fun UpdateScreen(onClose: () -> Unit) {
     suspend fun runCheck() {
         if (checking) return
         checking = true
-        val r = withContext(Dispatchers.IO) { UpdateChecker.fetchLatest() }
+        // 按当前包名挑资产：Google 变体只下 -google 那份，否则包名对不上装不上
+        val flavor = UpdateChecker.flavorOf(context)
+        val r = withContext(Dispatchers.IO) { UpdateChecker.fetchLatest(flavor) }
         state = r.fold(
             onSuccess = { rel -> OtaState.Ready(rel, UpdateChecker.isNewer(rel.version, current)) },
             onFailure = { e -> OtaState.Failed(e.message ?: tr("网络不可用", "Network unavailable")) }
@@ -330,6 +332,23 @@ private fun UpdateScreen(onClose: () -> Unit) {
                         downloadProgress = null
                         when (result) {
                             is com.panl.installer.core.ApkDownloader.Result.Success -> {
+                                // 兜底校验：下到的包必须和本机安装器同包名。
+                                // 两个变体（AOSP / google）各发一份 APK，选错了装上去就是
+                                // INSTALL_FAILED_UPDATE_INCOMPATIBLE，这里提前拦下并说清楚。
+                                val got = withContext(Dispatchers.IO) {
+                                    com.panl.installer.core.ApkInspector.inspect(context, result.file)
+                                }
+                                if (got != null && got.packageName != context.packageName) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        tr(
+                                            "下到的是 ${got.packageName} 的包，和当前安装器（${context.packageName}）对不上",
+                                            "Downloaded ${got.packageName}, which doesn't match this installer (${context.packageName})"
+                                        ),
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                    return@launch
+                                }
                                 // 交给安装页：content:// + 临时授权，避免 FileUriExposedException
                                 val uri = androidx.core.content.FileProvider.getUriForFile(
                                     context, "${context.packageName}.files", result.file
