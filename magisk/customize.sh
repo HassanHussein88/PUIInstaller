@@ -293,8 +293,7 @@ clean_files() {
     rm -rf "$MODPATH/addon" 2>/dev/null
     rm -f "$MODPATH/install.sh" 2>/dev/null
     prune_files
-    # 换掉系统 APK 后资源缓存和 package_cache 必须清，否则系统还在用旧资源
-    rm -rf /data/resource-cache/* /data/system/package_cache/* 2>/dev/null
+    # apply_binds 已按目标清理安装器解析缓存，保留其他应用的缓存。
 }
 
 run_install() {
