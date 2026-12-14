@@ -134,14 +134,20 @@ resolve_mode() {
     esac
 }
 
-# PMS 会把系统 APK 的解析结果缓存在 /data/system/package_cache/<hash>/<APK 名>-<flags>-<hash>。
+# PMS 会把系统 APK 的解析结果缓存在 /data/system/package_cache/<hash>/<前缀>-<flags>-<hash>。
+# 前缀可能是 APK 目录名（PackageInstaller-...），也可能是真实包名
+# （Google 变体是 com.google.android.packageinstaller-...），两种都要清。
 # 这个缓存按「APK 路径」命中，不比较文件大小/时间 —— 覆盖了系统 APK 之后不清它，
 # 软重启后 PMS 还是拿旧解析（实测：版本号仍显示厂商的 37，组件也还是原厂的）。
 drop_parse_cache() {
     dpc_target="$1"
+    dpc_pkg="$2"
     dpc_name=$(basename "$dpc_target")
     dpc_base="${dpc_name%.apk}"
-    rm -f /data/system/package_cache/*/"$dpc_base"-* 2>/dev/null
+    for dpc_prefix in "$dpc_base" "$dpc_pkg"; do
+        [ -n "$dpc_prefix" ] || continue
+        rm -f /data/system/package_cache/*/"$dpc_prefix"-* 2>/dev/null
+    done
 }
 
 # 处理一个包名：找目标 → 放模块树 / 拷到 STORE → 写 install.conf
@@ -220,7 +226,7 @@ apply_binds() {
         fi
 
         # 不管挂没挂上，都把旧解析缓存清掉；清完必须软重启才会重新扫描
-        drop_parse_cache "$target"
+        drop_parse_cache "$target" "$pkg"
     done < "$CONF"
 }
 

@@ -32,7 +32,9 @@ prepare_stock_rescan() {
             continue
         fi
 
-        # PMS 扫描的是安装器目录，缓存名可能与 APK 文件名不同。
+        # PMS 扫描的是安装器目录，缓存前缀可能是目录名，也可能是真实包名：
+        #   PackageInstaller-16-...
+        #   com.google.android.packageinstaller-<token>-0-...
         parent=${target%/*}
         base=${parent##*/}
         case "$base" in
@@ -40,13 +42,16 @@ prepare_stock_rescan() {
             *) echo "$pkg: skip cache cleanup (unknown directory)"; continue ;;
         esac
         cleared=0
-        for entry in /data/system/package_cache/*/"$base"-[0-9]*; do
-            [ -f "$entry" ] && [ ! -L "$entry" ] || continue
-            if rm -f "$entry"; then
-                cleared=$((cleared + 1))
-            else
-                echo "$pkg: failed to remove ${entry##*/}"
-            fi
+        for prefix in "$base" "$pkg"; do
+            [ -n "$prefix" ] || continue
+            for entry in /data/system/package_cache/*/"$prefix"-*; do
+                [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+                if rm -f "$entry"; then
+                    cleared=$((cleared + 1))
+                else
+                    echo "$pkg: failed to remove ${entry##*/}"
+                fi
+            done
         done
         echo "$pkg: stock rescan prepared ($cleared cache entries removed)"
     done < "$CONF"

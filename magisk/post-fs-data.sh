@@ -65,7 +65,12 @@ while IFS='|' read -r pkg apk target mode; do
     # service.sh 补挂时，等系统启动完成并确认 PUI 生效后再处理缓存。
     [ "$1" = "--mount-only" ] && continue
     # 关键：清掉旧解析缓存。清完要下一次软重启 / 开机扫描才会用新 APK。
+    # 缓存前缀可能是 APK 目录名（PackageInstaller-...），也可能是真实包名
+    # （Google 变体是 com.google.android.packageinstaller-...），两种都要清。
     cache_name=$(basename "$target")
     cache_base="${cache_name%.apk}"
-    rm -f /data/system/package_cache/*/"$cache_base"-* 2>/dev/null
+    for cache_prefix in "$cache_base" "$pkg"; do
+        [ -n "$cache_prefix" ] || continue
+        rm -f /data/system/package_cache/*/"$cache_prefix"-* 2>/dev/null
+    done
 done < "$CONF"
