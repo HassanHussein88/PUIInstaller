@@ -13,9 +13,48 @@ STORE=/data/adb/pui_installer
 CONF="$MODDIR/install.conf"
 LOG="$STORE/service.log"
 
+# 临时 root 整机重启后挂载会消失，卸载脚本却不会执行。
+# 等本次扫描结束，只清理已确认由 PUI 接管的安装器解析缓存。
+prepare_stock_rescan() {
+    while IFS='|' read -r pkg apk target mode; do
+        case "$pkg" in
+            com.android.packageinstaller|com.google.android.packageinstaller) ;;
+            *) continue ;;
+        esac
+        component="$pkg/com.panl.installer.ui.InstallActivity"
+        if ! cmd package resolve-activity --brief --user 0 -n "$component" 2>/dev/null |
+                grep -Fqx "$component"; then
+            echo "$pkg: skip cache cleanup (PUI inactive)"
+            continue
+        fi
+        if ! cmp -s "$MODDIR/files/$apk" "$target"; then
+            echo "$pkg: skip cache cleanup (APK mismatch)"
+            continue
+        fi
+
+        # PMS 扫描的是安装器目录，缓存名可能与 APK 文件名不同。
+        parent=${target%/*}
+        base=${parent##*/}
+        case "$base" in
+            OppoPackageInstaller|PackageInstaller|GooglePackageInstaller) ;;
+            *) echo "$pkg: skip cache cleanup (unknown directory)"; continue ;;
+        esac
+        cleared=0
+        for entry in /data/system/package_cache/*/"$base"-[0-9]*; do
+            [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+            if rm -f "$entry"; then
+                cleared=$((cleared + 1))
+            else
+                echo "$pkg: failed to remove ${entry##*/}"
+            fi
+        done
+        echo "$pkg: stock rescan prepared ($cleared cache entries removed)"
+    done < "$CONF"
+}
+
 (
     # late-load 模式下如果只跑到了 service 阶段，这里把挂载再补一遍（幂等）
-    [ -f "$MODDIR/post-fs-data.sh" ] && sh "$MODDIR/post-fs-data.sh" >/dev/null 2>&1
+    [ -f "$MODDIR/post-fs-data.sh" ] && sh "$MODDIR/post-fs-data.sh" --mount-only >/dev/null 2>&1
 
     i=0
     while [ "$i" -lt 90 ]; do
@@ -41,4 +80,15 @@ LOG="$STORE/service.log"
         pm enable --user 0 "$pkg/com.panl.installer.ui.UninstallActivity" >/dev/null 2>&1
         echo "$pkg: components checked ($mode)" >> "$LOG"
     done < "$CONF"
+
+    i=0
+    while [ "$(getprop sys.boot_completed)" != 1 ]; do
+        if [ "$i" -ge 90 ]; then
+            echo "skip cache cleanup (boot timeout)" >> "$LOG"
+            exit 0
+        fi
+        sleep 2
+        i=$((i + 1))
+    done
+    prepare_stock_rescan >> "$LOG" 2>&1
 ) &

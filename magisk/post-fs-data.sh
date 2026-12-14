@@ -62,6 +62,8 @@ while IFS='|' read -r pkg apk target mode; do
         echo "$pkg: already in place" >> "$LOG"
     fi
 
+    # service.sh 补挂时，等系统启动完成并确认 PUI 生效后再处理缓存。
+    [ "$1" = "--mount-only" ] && continue
     # 关键：清掉旧解析缓存。清完要下一次软重启 / 开机扫描才会用新 APK。
     cache_name=$(basename "$target")
     cache_base="${cache_name%.apk}"
