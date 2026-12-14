@@ -88,11 +88,12 @@ resolve_target() {
         esac
         for d in $dirs; do
             [ -d "$d" ] || continue
-            f=$(ls "$d"/*.apk 2>/dev/null | head -n 1)
-            if [ -n "$f" ]; then
+            # 旧版可能留下同名 .apk 目录，不能把 ls 输出的目录内容当作绝对路径。
+            for f in "$d"/*.apk; do
+                [ -f "$f" ] || continue
                 sys_apk=$f
-                break
-            fi
+                break 2
+            done
         done
     fi
 
@@ -163,15 +164,19 @@ install_one() {
     target_dir=$(dirname "$target")
     target_name=$(basename "$target")
 
-    resolve_mode "$target"
+    # rel 只表示父目录；下面写入模块树时才拼接一次 APK 文件名。
+    resolve_mode "$target_dir"
 
     if [ "$mode" = "mount" ]; then
         ui_print "- $ipkg -> /$rel/$target_name (module overlay)"
         mkdir -p "$MODPATH/$rel" || abort "- Can't create $MODPATH/$rel"
+        # mv 遇到旧版残留的同名目录会把文件移到里面，不能继续安装。
+        [ ! -d "$MODPATH/$rel/$target_name" ] || abort "- Stale APK directory: $rel/$target_name. Remove the old module and reinstall."
         # 先写临时名再 rename：模块更新时旧 APK 可能正被 system_server mmap，
         # 直接覆盖会 ETXTBSY（Text file busy）；rename 不会碰旧 inode。
         cp -f "$src" "$MODPATH/$rel/.$target_name.new" || abort "- Copy failed: $rel/$target_name"
         mv -f "$MODPATH/$rel/.$target_name.new" "$MODPATH/$rel/$target_name" || abort "- Move failed: $rel/$target_name"
+        [ -f "$MODPATH/$rel/$target_name" ] && [ -s "$MODPATH/$rel/$target_name" ] || abort "- Invalid overlay APK: $rel/$target_name"
         chmod 755 "$MODPATH/$rel" 2>/dev/null
     else
         ui_print "- $ipkg -> $target (bind mount)"
