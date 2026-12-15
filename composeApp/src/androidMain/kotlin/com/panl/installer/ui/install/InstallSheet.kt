@@ -676,13 +676,24 @@ private fun ReadySheet(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                PuiIconView(
-                    if (same) PuiIcon.Check else PuiIcon.Warning,
-                    Modifier.size(16.dp),
-                    // 主题里没有「成功」色；一致用固定的绿（明暗主题上都读得出来），
-                    // 不一致用 error —— 别再拿 primary，这个主题的 primary 本身就是洋红，看着像警告
-                    tint = if (same) androidx.compose.ui.graphics.Color(0xFF2E9E63) else scheme.error
-                )
+                if (same) {
+                    androidx.compose.foundation.Image(
+                        painter = androidx.compose.ui.res.painterResource(R.drawable.ic_shield_tick),
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        // 主题里没有「成功」色；一致用固定的绿（明暗主题上都读得出来），
+                        // 不一致用 error —— 别再拿 primary，这个主题的 primary 本身就是洋红，看着像警告
+                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(
+                            androidx.compose.ui.graphics.Color(0xFF2E9E63)
+                        )
+                    )
+                } else {
+                    PuiIconView(
+                        PuiIcon.Warning,
+                        Modifier.size(16.dp),
+                        tint = scheme.error
+                    )
+                }
                 Spacer(Modifier.width(6.dp))
                 Text(
                     if (same) tr("签名一致", "Signature matches")
