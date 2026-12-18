@@ -574,7 +574,7 @@ private fun smoothStep(edge0: Float, edge1: Float, x: Float): Float {
 
 
 @Composable
-private fun ReadySheet(
+internal fun ReadySheet(
     info: ApkInfo,
     atBottom: Boolean,
     onClose: () -> Unit,

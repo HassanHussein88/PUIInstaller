@@ -237,6 +237,19 @@ ksud module install out/PUIInstaller-3.8.73-magisk.zip
 重新扫描，不用硬重启。之后每次开机 late-load 时 `post-fs-data.sh` 会重新挂载并
 清缓存。
 
+**ColorOS ADB 安装确认**
+
+ColorOS 17 把 `adb install` 的确认请求通过厂商广播
+`oplus.intent.action.OPLUS_INSTALL_FROM_ADB` 发给当前默认安装器，
+而不是直接使用标准 `CONFIRM_INSTALL`。PUI 作为默认安装器时会接收这条广播，
+校验请求来源，把暂存的 APK 复制到自己的私有目录并校验哈希，再显示明确的
+安装确认页。点「安装」后由 PUI 创建并提交新的安装会话；点「取消」会向 ColorOS
+回传取消结果，让电脑端的 `adb install` 及时结束。若 ROM 没有给 PUI 厂商签名
+权限，取消回传会尝试通过已有的 root 权限完成。
+
+注意：较新的 adb 客户端可能自动采用 Incremental Install，这类安装不会经过
+ColorOS 的安装器确认广播。需要确认界面时使用 `adb install --no-incremental`。
+
 模块目录形如（安装器就在模块文件夹里，不会“消失”在别的目录）：
 
 ```
