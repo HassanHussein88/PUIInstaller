@@ -2,6 +2,7 @@ package com.panl.installer.adb
 
 import android.app.NotificationManager
 import android.content.pm.PackageInstaller
+import android.os.SystemClock
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
@@ -34,7 +35,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.panl.installer.core.ApkInfo
 import com.panl.installer.core.ApkInspector
+import com.panl.installer.core.Haptics
+import com.panl.installer.core.InstallHistory
 import com.panl.installer.core.InstallerLog
+import com.panl.installer.core.Notifications
+import com.panl.installer.core.Settings
 import com.panl.installer.i18n.tr
 import com.panl.installer.ui.anim.SeamlessActivity
 import com.panl.installer.ui.install.ReadySheet
@@ -64,6 +69,8 @@ class AdbConfirmActivity : SeamlessActivity() {
     private var snapshotDir: java.io.File? = null
     private var closing = false
     private var installing = false
+    private var lastNotifyAt = 0L
+    private var lastNotifyPercent = -1
     private var state by mutableStateOf<ScreenState>(ScreenState.Loading)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -171,6 +178,10 @@ class AdbConfirmActivity : SeamlessActivity() {
         if (installing) return
         installing = true
         state = ScreenState.Installing(ready.info, 0f)
+        notifyAdbProgress(
+            ready.info, Notifications.Stage.COPYING, 0f,
+            tr("正在写入安装会话", "Writing the install session")
+        )
         val waiter = AdbInstallResults.register(requestId)
         lifecycleScope.launch {
             var sessionId = -1
@@ -180,6 +191,10 @@ class AdbConfirmActivity : SeamlessActivity() {
                 ) { progress ->
                     runOnUiThread {
                         if (state is ScreenState.Installing) state = ScreenState.Installing(ready.info, progress)
+                        notifyAdbProgress(
+                            ready.info, Notifications.Stage.COPYING, progress,
+                            tr("正在复制安装包", "Copying the APK")
+                        )
                     }
                 }
             }
@@ -189,10 +204,18 @@ class AdbConfirmActivity : SeamlessActivity() {
                 val message = started.exceptionOrNull()?.message ?: tr("创建安装会话失败", "Failed to create the install session")
                 val rejected = withContext(Dispatchers.IO) { rejectAdb(requestId, ready.info.packageName) }
                 runCatching { ready.snapshot.dir.deleteRecursively() }
+                stopAdbProgress()
+                if (Settings.get(this@AdbConfirmActivity).showNotification) {
+                    Notifications.showFailed(this@AdbConfirmActivity, ready.info.label, message)
+                }
                 state = ScreenState.Failed(ready.info, message, rejected)
                 installing = false
                 return@launch
             }
+            notifyAdbProgress(
+                ready.info, Notifications.Stage.INSTALLING, null,
+                tr("正在安装，请稍候", "Installing, please wait")
+            )
             val outcome = withTimeoutOrNull(180_000L) { waiter.await() }
             if (outcome == null) {
                 runCatching {
@@ -200,22 +223,71 @@ class AdbConfirmActivity : SeamlessActivity() {
                 }
                 withContext(Dispatchers.IO) { rejectAdb(requestId, ready.info.packageName) }
                 runCatching { ready.snapshot.dir.deleteRecursively() }
-                state = ScreenState.Failed(ready.info, tr("等待系统安装结果超时", "Timed out waiting for the system install result"), true)
+                val message = tr("等待系统安装结果超时", "Timed out waiting for the system install result")
+                if (Settings.get(this@AdbConfirmActivity).showNotification) {
+                    Notifications.showFailed(this@AdbConfirmActivity, ready.info.label, message)
+                }
+                state = ScreenState.Failed(ready.info, message, true)
             } else if (outcome.success) {
                 InstallerLog.record(this@AdbConfirmActivity, "ADB", "installed ${ready.info.packageName} id=$requestId")
                 runCatching { ready.snapshot.dir.deleteRecursively() }
+                // 与 InstallController 的手动确认安装成功路径保持一致：
+                // 历史、触感、完成通知（含“打开应用”）。ADB 输入是系统托管的
+                // vmdl 暂存包，不是用户选择的本地文件，因此不执行
+                // deleteApkAfterInstall / confirmBeforeDelete，也不展示删除提示。
+                InstallHistory.record(this@AdbConfirmActivity, ready.info)
+                Haptics.installSuccess(this@AdbConfirmActivity)
+                if (Settings.get(this@AdbConfirmActivity).showNotification) {
+                    Notifications.showInstalled(
+                        this@AdbConfirmActivity, ready.info.label, ready.info.packageName
+                    )
+                }
                 state = ScreenState.Success(ready.info)
             } else {
                 val rejected = withContext(Dispatchers.IO) { rejectAdb(requestId, ready.info.packageName) }
                 runCatching { ready.snapshot.dir.deleteRecursively() }
+                val message = outcome.message.ifBlank {
+                    tr("系统返回错误 ${outcome.status}", "System returned status ${outcome.status}")
+                }
+                if (Settings.get(this@AdbConfirmActivity).showNotification) {
+                    Notifications.showFailed(this@AdbConfirmActivity, ready.info.label, message)
+                }
                 state = ScreenState.Failed(
-                    ready.info,
-                    outcome.message.ifBlank { tr("系统返回错误 ${outcome.status}", "System returned status ${outcome.status}") },
-                    rejected
+                    ready.info, message, rejected
                 )
             }
             installing = false
         }
+    }
+
+    /** 与 InstallController 的进度通知保持一致：250ms 节流，并遵守总通知开关。 */
+    private fun notifyAdbProgress(
+        info: ApkInfo,
+        stage: Notifications.Stage,
+        fraction: Float?,
+        text: String
+    ) {
+        if (!Settings.get(this).showNotification) return
+        val now = SystemClock.elapsedRealtime()
+        val percent = fraction?.let { (it * 100).toInt() }
+        if (percent == lastNotifyPercent && now - lastNotifyAt < 1000) return
+        if (fraction != null && now - lastNotifyAt < 250) return
+        lastNotifyAt = now
+        lastNotifyPercent = percent ?: -1
+        Notifications.showInstall(
+            context = this,
+            label = info.label,
+            stage = stage,
+            fraction = fraction,
+            text = text,
+            promoted = Notifications.canPromote(this)
+        )
+    }
+
+    private fun stopAdbProgress() {
+        lastNotifyAt = 0L
+        lastNotifyPercent = -1
+        Notifications.cancelProgress(this)
     }
 
     private fun rejectAndClose(pkg: String?) {
