@@ -1,14 +1,48 @@
 package com.panl.installer.adb
 
 import android.content.Context
-import java.io.FileOutputStream
+import android.content.Intent
 import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
 
+/** ADB-specific provenance attached to PUI's normal install Intent/service flow. */
+data class AdbRequest(
+    val id: Int,
+    val stageDir: String,
+    val packageName: String
+) {
+    fun putTo(intent: Intent): Intent = intent
+        .putExtra(EXTRA_ADB_REQUEST_ID, id)
+        .putExtra(EXTRA_ADB_STAGE_DIR, stageDir)
+        .putExtra(EXTRA_ADB_PACKAGE, packageName)
+
+    companion object {
+        const val EXTRA_ADB_REQUEST_ID = "com.panl.installer.extra.ADB_REQUEST_ID"
+        const val EXTRA_ADB_STAGE_DIR = "com.panl.installer.extra.ADB_STAGE_DIR"
+        const val EXTRA_ADB_PACKAGE = "com.panl.installer.extra.ADB_PACKAGE"
+        private val PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
+
+        fun fromIntent(context: Context, intent: Intent?): AdbRequest? {
+            if (intent == null) return null
+            val id = intent.getIntExtra(EXTRA_ADB_REQUEST_ID, -1)
+            val dir = intent.getStringExtra(EXTRA_ADB_STAGE_DIR) ?: return null
+            val pkg = intent.getStringExtra(EXTRA_ADB_PACKAGE) ?: return null
+            if (id <= 0 || !PACKAGE.matches(pkg)) return null
+            val root = File(context.cacheDir, AdbStage.ROOT).canonicalFile
+            val actual = runCatching { File(dir).canonicalFile }.getOrNull() ?: return null
+            if (actual.parentFile != root || !actual.name.startsWith("$id-")) return null
+            return AdbRequest(id, actual.absolutePath, pkg)
+        }
+    }
+}
+
 /** Only accept the package manager's sealed staging tree, never arbitrary broadcast paths. */
 internal object AdbStage {
+    const val ROOT = "adb-confirm"
+    private const val MANIFEST = ".pui-adb-sha256"
     private val base = Regex("""/data/app/vmdl([1-9][0-9]{0,9})\.tmp/base\.apk""")
     private val split = Regex("""split_[A-Za-z0-9_.-]+\.apk""")
 
@@ -59,7 +93,7 @@ internal object AdbStage {
      */
     fun snapshot(context: Context, id: Int): Snapshot {
         val source = files(File(path(id)))
-        val root = File(context.cacheDir, "adb-confirm").apply { mkdirs() }
+        val root = File(context.cacheDir, ROOT).apply { mkdirs() }
         val now = System.currentTimeMillis()
         root.listFiles()?.filter { now - it.lastModified() > 6 * 3600_000L }
             ?.forEach { runCatching { it.deleteRecursively() } }
@@ -78,10 +112,48 @@ internal object AdbStage {
                 require(input.length() == before && output.length() == before) { "APK 在读取时发生变化" }
                 output to digest
             }
+            File(dir, MANIFEST).writeText(
+                copied.joinToString("\n") {
+                    "${it.second.toHex()} ${it.first.name}"
+                }
+            )
             return Snapshot(dir, copied.map { it.first }, copied.associate { it.first.name to it.second })
         } catch (t: Throwable) {
             runCatching { dir.deleteRecursively() }
             throw t
+        }
+    }
+
+    /** Re-open a bridge snapshot and verify every byte again before the normal PUI installer uses it. */
+    fun restore(context: Context, request: AdbRequest): Snapshot {
+        val root = File(context.cacheDir, ROOT).canonicalFile
+        val dir = File(request.stageDir).canonicalFile
+        require(dir.parentFile == root && dir.name.startsWith("${request.id}-")) { "非法的 ADB 暂存目录" }
+        val files = files(File(dir, "base.apk"))
+        val manifest = File(dir, MANIFEST).takeIf { it.isFile }?.readLines().orEmpty()
+        val expected = manifest.associate { line ->
+            val parts = line.trim().split(' ', limit = 2)
+            require(parts.size == 2 && parts[0].length == 64) { "ADB 暂存清单损坏" }
+            parts[1] to parts[0]
+        }
+        require(expected.keys == files.map { it.name }.toSet()) { "ADB 暂存文件列表不一致" }
+        val actual = files.associate { file ->
+            val digest = digest(file).toHex()
+            require(expected[file.name] == digest) { "APK 在确认前发生变化，已取消安装" }
+            file.name to digest
+        }
+        return Snapshot(
+            dir = dir,
+            files = files,
+            digests = files.associate { it.name to hexToBytes(actual.getValue(it.name)) }
+        )
+    }
+
+    fun cleanup(context: Context, request: AdbRequest) {
+        val root = File(context.cacheDir, ROOT).canonicalFile
+        val dir = runCatching { File(request.stageDir).canonicalFile }.getOrNull() ?: return
+        if (dir.parentFile == root && dir.name.startsWith("${request.id}-")) {
+            runCatching { dir.deleteRecursively() }
         }
     }
 
@@ -96,4 +168,9 @@ internal object AdbStage {
         }
         return hash.digest()
     }
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+
+    private fun hexToBytes(hex: String): ByteArray =
+        ByteArray(hex.length / 2) { index -> hex.substring(index * 2, index * 2 + 2).toInt(16).toByte() }
 }

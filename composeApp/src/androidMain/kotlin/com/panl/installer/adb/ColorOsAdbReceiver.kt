@@ -64,6 +64,9 @@ class ColorOsAdbReceiver : BroadcastReceiver() {
         }
         val launch = Intent(context, AdbConfirmActivity::class.java)
             .putExtra(AdbConfirmActivity.EXTRA_STAGE, id)
+            // Only used to answer ColorOS when the staged APK cannot be inspected.
+            // The accepted install request gets its package name from the APK manifest.
+            .putExtra(AdbConfirmActivity.EXTRA_PACKAGE, intent.getStringExtra("packageName"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
         InstallerLog.record(context, "ADB", "request id=$id")
         // A blocked background activity launch can return without throwing. Keep a tap target
@@ -85,17 +88,17 @@ class ColorOsAdbReceiver : BroadcastReceiver() {
     }
 }
 
-internal suspend fun Context.rejectAdb(id: Int, pkg: String?): Boolean = withContext(Dispatchers.IO) {
+internal suspend fun rejectAdb(context: Context, id: Int, pkg: String?): Boolean = withContext(Dispatchers.IO) {
     if (pkg.isNullOrBlank() || !Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+").matches(pkg)) {
         return@withContext false
     }
     val path = AdbStage.path(id)
     val cancel = Intent("oplus.intent.action.OPLUS_ADB_INSTALL_CANCEL")
         .setPackage("android").putExtra("apkPath", path).putExtra("packageName", pkg)
-    if (checkSelfPermission(COLOR_OS_PERMISSION) == PackageManager.PERMISSION_GRANTED) {
-        val sent = runCatching { sendBroadcast(cancel) }.isSuccess
+    if (context.checkSelfPermission(COLOR_OS_PERMISSION) == PackageManager.PERMISSION_GRANTED) {
+        val sent = runCatching { context.sendBroadcast(cancel) }.isSuccess
         if (sent) {
-            InstallerLog.record(this@rejectAdb, "ADB", "cancel id=$id via vendor permission")
+            InstallerLog.record(context, "ADB", "cancel id=$id via vendor permission")
             return@withContext true
         }
     }
@@ -107,6 +110,6 @@ internal suspend fun Context.rejectAdb(id: Int, pkg: String?): Boolean = withCon
         val (ok, output) = RootShell.run(command, timeoutSec = 8)
         ok && output.contains("Broadcast completed")
     }.getOrDefault(false)
-    InstallerLog.record(this@rejectAdb, "ADB", "cancel id=$id via root=$sent")
+    InstallerLog.record(context, "ADB", "cancel id=$id via root=$sent")
     sent
 }

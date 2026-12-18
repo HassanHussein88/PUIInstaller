@@ -10,6 +10,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
+import com.panl.installer.adb.AdbRequest
+import com.panl.installer.adb.AdbStage
+import com.panl.installer.adb.rejectAdb
 import com.panl.installer.core.ApkInfo
 import com.panl.installer.core.ApkDownloader
 import com.panl.installer.core.ApkInspector
@@ -30,6 +33,8 @@ import com.panl.installer.core.VersionRelation
 import com.panl.installer.core.WebGate
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -37,6 +42,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import com.panl.installer.i18n.tr
+
+/** ADB cancellation must survive the finishing Activity's lifecycle scope. */
+private val adbExitScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 /** 安装页的所有状态。 */
 sealed interface InstallUiState {
@@ -159,7 +167,9 @@ class InstallController(
      * 「浮窗 + 通知」样式：浮窗只负责确认，点「安装」后把活交给 [LiveInstallService]，
      * 界面立刻关掉，进度和结果都在实时通知里。
      */
-    private val handOffToLive: Boolean = false
+    private val handOffToLive: Boolean = false,
+    /** ColorOS ADB 请求：其余每一步仍走与普通安装相同的状态机。 */
+    private val adbRequest: AdbRequest? = null
 ) {
 
     private val TAG = "InstallController"
@@ -181,6 +191,7 @@ class InstallController(
     /** 拆分包解出来的临时目录，退出时一起删。 */
     private var bundleDir: File? = null
     private var installedInfo: ApkInfo? = null
+    private var adbResolved = false
 
     private val settings get() = Settings.get(activity)
 
@@ -196,6 +207,11 @@ class InstallController(
             "intent action=${intent.action} data=${intent.data} type=${intent.type} " +
                 "clip=${intent.clipData?.itemCount ?: 0}"
         )
+
+        if (adbRequest != null) {
+            loadAdb(adbRequest)
+            return
+        }
 
         if (intent.action == ACTION_CONFIRM_INSTALL) {
             handleConfirmSession(intent)
@@ -230,6 +246,69 @@ class InstallController(
         sourceUri = data
         InstallEngine.Bus.outcome = null
         load(data)
+    }
+
+    /** ADB 输入只替换“安装包从哪里来”，后续确认、安装和结果页全部复用官方流程。 */
+    private fun loadAdb(request: AdbRequest) {
+        activity.lifecycleScope.launch {
+            state = InstallUiState.Preparing(null)
+            val info = withContext(Dispatchers.IO) {
+                runCatching {
+                    val snapshot = AdbStage.restore(activity, request)
+                    val raw = ApkInspector.inspect(activity, snapshot.base)
+                        ?: error(tr("无法解析安装包", "Can't parse this APK"))
+                    raw.copy(
+                        sourcePackage = "com.android.shell",
+                        splits = snapshot.files.drop(1),
+                        selectedSplits = snapshot.files.drop(1).map { it.absolutePath }.toSet()
+                    )
+                }
+            }
+            info.onSuccess { apk ->
+                installedInfo = apk
+                // ADB 包来自系统暂存目录，不是用户本地文件，永远不显示删除安装包操作。
+                sourceExists = false
+                state = InstallUiState.Ready(apk)
+                if (apk.splits.isNotEmpty()) openSplitPicker()
+            }.onFailure { t ->
+                val message = t.message ?: tr("无法读取 ADB 暂存的安装包", "Can't read the APK staged by ADB")
+                InstallerLog.record(activity, "OPEN", "ADB load failed: $message", t)
+                failAdbRequest()
+                state = InstallUiState.Error(tr("无法解析安装包", "Can't parse the APK"), message)
+            }
+        }
+    }
+
+    private suspend fun completeAdbSuccess() {
+        val request = adbRequest ?: return
+        if (adbResolved) return
+        adbResolved = true
+        withContext(Dispatchers.IO) { AdbStage.cleanup(activity.applicationContext, request) }
+    }
+
+    /** 最终失败或取消：同时让 ColorOS 的 ADB 等待方收到失败结果并清理私有快照。 */
+    private suspend fun failAdbRequest() {
+        val request = adbRequest ?: return
+        if (adbResolved) return
+        adbResolved = true
+        val pkg = installedInfo?.packageName ?: request.packageName
+        withContext(Dispatchers.IO) {
+            rejectAdb(activity.applicationContext, request.id, pkg)
+            AdbStage.cleanup(activity.applicationContext, request)
+        }
+    }
+
+    /** Claim the request before leaving the main thread so Close cannot send a second cancel. */
+    private fun cancelAdbInBackground() {
+        val request = adbRequest ?: return
+        if (adbResolved) return
+        adbResolved = true
+        val pkg = installedInfo?.packageName ?: request.packageName
+        val context = activity.applicationContext
+        adbExitScope.launch {
+            rejectAdb(context, request.id, pkg)
+            AdbStage.cleanup(context, request)
+        }
     }
 
     // ---------------- 分享链接 → 下载 → 安装 ----------------
@@ -813,6 +892,7 @@ class InstallController(
                     "This app is on the blacklist — install blocked"
                 )
             )
+            cancelAdbInBackground()
             return
         }
 
@@ -831,6 +911,7 @@ class InstallController(
                     "The signature doesn't match the installed version, so it can't be installed over it. Uninstall the old version first."
                 )
             )
+            cancelAdbInBackground()
             return
         }
 
@@ -845,6 +926,7 @@ class InstallController(
                 val passed = BiometricGate.authenticate(activity)
                 if (!passed) {
                     InstallerLog.record(activity, "INSTALL", "生物认证未通过，安装取消 ${info.packageName}")
+                    failAdbRequest()
                     state = InstallUiState.Failed(
                         info,
                         tr("认证未通过，安装已取消", "Authentication failed — install cancelled")
@@ -857,7 +939,7 @@ class InstallController(
             // 会话创建、进度、结果通知、历史记录、删源文件都由服务负责。
             if (handOffToLive) {
                 handedOff = true
-                LiveInstallService.start(activity, info, sourceUri, autoStart = true)
+                LiveInstallService.start(activity, info, sourceUri, autoStart = true, adbRequest = adbRequest)
                 runCatching { activity.finish() }
                 return@launch
             }
@@ -870,6 +952,7 @@ class InstallController(
                     val message = tr("安装包结构校验失败：不是有效的 zip，或缺少 AndroidManifest.xml", "APK structure check failed: not a valid zip, or AndroidManifest.xml is missing")
                     stopProgress()
                     if (settings.showNotification) Notifications.showFailed(activity, info.label, message)
+                    failAdbRequest()
                     state = InstallUiState.Failed(info, message)
                     return@launch
                 }
@@ -894,6 +977,7 @@ class InstallController(
                 val message = InstallEngine.Bus.outcome?.message ?: tr("创建安装会话失败", "Failed to create the install session")
                 InstallerLog.record(activity, "INSTALL", "创建会话失败 ${info.packageName}: $message")
                 if (settings.showNotification) Notifications.showFailed(activity, info.label, message)
+                failAdbRequest()
                 state = InstallUiState.Failed(info, message)
                 return@launch
             }
@@ -920,6 +1004,7 @@ class InstallController(
                 val message = tr("安装超时，系统没有返回结果", "Install timed out — the system returned no result")
                 InstallerLog.record(activity, "INSTALL", "安装超时 ${info.packageName}")
                 if (settings.showNotification) Notifications.showFailed(activity, info.label, message)
+                failAdbRequest()
                 state = InstallUiState.Failed(info, message)
                 return@launch
             }
@@ -953,6 +1038,7 @@ class InstallController(
                         startInstall()
                         return@launch
                     }
+                    failAdbRequest()
                     state = InstallUiState.Failed(
                         info,
                         tr("该安装包没有签名，补签也没成功", "The APK is unsigned and re-signing failed")
@@ -973,10 +1059,12 @@ class InstallController(
                     startInstall()
                     return@launch
                 }
+                failAdbRequest()
                 state = InstallUiState.Failed(info, outcome.message)
                 return@launch
             }
 
+            completeAdbSuccess()
             // 装成功了就留一条历史（存的是**当时这个 APK** 的信息）
             InstallHistory.record(activity, info)
             // 手里的反馈：两下短震，确认装完了（设备没马达/关了触感时静默跳过）
@@ -990,7 +1078,8 @@ class InstallController(
             stagedFile?.delete()
             innerApk?.delete()
             innerApk = null
-            val shouldDelete = settings.deleteApkAfterInstall
+            // ADB 的输入是系统托管暂存包：不询问也不自动删除。
+            val shouldDelete = adbRequest == null && settings.deleteApkAfterInstall
             if (shouldDelete && settings.confirmBeforeDelete) {
                 deleteDialogVisible = true
                 pendingDelete = true
@@ -1028,6 +1117,7 @@ class InstallController(
 
     /** 结果页上手动删除安装包（设置里没开自动删除时用）。 */
     fun deleteSourceManually() {
+        if (adbRequest != null) return
         if (state !is InstallUiState.Success) return
         deleteSource()
     }
@@ -1039,6 +1129,7 @@ class InstallController(
     private var sourceExists by mutableStateOf(false)
 
     private fun deleteSource() {
+        if (adbRequest != null) return
         val current = state as? InstallUiState.Success ?: return
         activity.lifecycleScope.launch {
             val ok = withContext(Dispatchers.IO) { SourceCleaner.delete(activity, sourceUri, null) }
@@ -1237,10 +1328,14 @@ class InstallController(
 
     /** 失败后回到就绪态，让用户可以再点一次安装。 */
     fun retry() {
+        if (adbRequest != null) return
         val info = installedInfo ?: return
         InstallEngine.Bus.outcome = null
         state = InstallUiState.Ready(info)
     }
+
+    /** ADB 请求被取消后系统会话已失效，不能像本地安装包一样在失败页原地重试。 */
+    fun canRetry(): Boolean = adbRequest == null
 
     fun openApp() {
         val info = installedInfo ?: return
@@ -1607,6 +1702,8 @@ class InstallController(
         stopKeyGuard()
         // 交给服务之后这份缓存还有用，删了服务就读不到了
         if (handedOff) return
+        // 用户在官方确认/失败页关闭窗口：回传 ADB 取消，并释放私有暂存副本。
+        cancelAdbInBackground()
         // 页面被关掉时别再继续下（下载循环会自己删掉半截文件）
         downloader?.cancel()
         // 批量流程还在跑的话先掐掉，否则它会在页面没了之后继续装

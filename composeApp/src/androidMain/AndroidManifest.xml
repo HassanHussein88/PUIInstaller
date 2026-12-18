@@ -176,14 +176,13 @@
                 <action android:name="oplus.intent.action.OPLUS_INSTALL_FROM_ADB" />
             </intent-filter>
         </receiver>
-        <receiver android:name=".adb.AdbResultReceiver" android:exported="false" />
         <activity
             android:name=".adb.AdbConfirmActivity"
             android:exported="false"
             android:excludeFromRecents="true"
             android:taskAffinity=""
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode"
-            android:theme="@style/Theme.PuiInstaller.Sheet" />
+            android:theme="@style/Theme.PuiInstaller.Invisible" />
 
         <activity
             android:name=".ui.InstallActivity"
