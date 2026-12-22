@@ -9,8 +9,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.lifecycleScope
 import com.panl.installer.R
+import com.panl.installer.adb.AdbRequest
+import com.panl.installer.adb.AdbStage
+import com.panl.installer.adb.rejectAdb
 import com.panl.installer.i18n.tr
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -41,9 +46,17 @@ class BiometricInstallActivity : ComponentActivity() {
         val splits = intent?.getStringArrayListExtra(LiveInstallService.EXTRA_SPLITS)
             .orEmpty().map(::File)
         val file = path?.let(::File)
+        val adbRequest = AdbRequest.fromIntent(this, intent)
 
         if (file == null || !file.exists()) {
             Log.w(TAG, "no staged file, abort")
+            if (adbRequest != null) lifecycleScope.launch {
+                withContext(Dispatchers.IO) {
+                    rejectAdb(applicationContext, adbRequest.id, adbRequest.packageName)
+                    AdbStage.cleanup(applicationContext, adbRequest)
+                }
+                finish()
+            } else
             finish()
             return
         }
@@ -60,10 +73,15 @@ class BiometricInstallActivity : ComponentActivity() {
                     packageName,
                     sourceUri,
                     autoStart = true,
-                    splits = splits
+                    splits = splits,
+                    adbRequest = adbRequest
                 )
             } else {
                 InstallerLog.record(this@BiometricInstallActivity, "INSTALL", "生物认证未通过，安装取消 $packageName")
+                if (adbRequest != null) withContext(Dispatchers.IO) {
+                    rejectAdb(applicationContext, adbRequest.id, adbRequest.packageName)
+                    AdbStage.cleanup(applicationContext, adbRequest)
+                }
                 Notifications.showFailed(
                     this@BiometricInstallActivity,
                     label,
@@ -80,13 +98,26 @@ class BiometricInstallActivity : ComponentActivity() {
         private const val TAG = "BiometricInstall"
 
         /** 从通知按钮或安装页拉起认证中转。 */
-        fun start(context: Context, file: File, label: String, packageName: String, sourceUri: Uri?) {
+        fun start(
+            context: Context,
+            file: File,
+            label: String,
+            packageName: String,
+            sourceUri: Uri?,
+            splits: List<File> = emptyList(),
+            adbRequest: AdbRequest? = null
+        ) {
             val intent = Intent(context, BiometricInstallActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
                 .putExtra(LiveInstallService.EXTRA_FILE, file.absolutePath)
                 .putExtra(LiveInstallService.EXTRA_LABEL, label)
                 .putExtra(LiveInstallService.EXTRA_PACKAGE, packageName)
                 .putExtra(LiveInstallService.EXTRA_URI, sourceUri?.toString())
+            intent.putStringArrayListExtra(
+                LiveInstallService.EXTRA_SPLITS,
+                ArrayList(splits.map { it.absolutePath })
+            )
+            adbRequest?.putTo(intent)
             runCatching { context.startActivity(intent) }
                 .onFailure { Log.e(TAG, "start failed", it) }
         }

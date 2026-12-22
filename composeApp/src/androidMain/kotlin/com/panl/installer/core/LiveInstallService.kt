@@ -6,6 +6,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.IBinder
 import android.util.Log
+import com.panl.installer.adb.AdbRequest
+import com.panl.installer.adb.AdbStage
+import com.panl.installer.adb.rejectAdb
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,10 +43,19 @@ class LiveInstallService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         Log.i(TAG, "onStartCommand action=$action")
+        val adbRequest = AdbRequest.fromIntent(this, intent)
 
         if (action == ACTION_CANCEL) {
             Notifications.cancelProgress(this)
-            stopSelf()
+            if (adbRequest != null) {
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        rejectAdb(applicationContext, adbRequest.id, adbRequest.packageName)
+                        AdbStage.cleanup(applicationContext, adbRequest)
+                    }
+                    stopSelf()
+                }
+            } else stopSelf()
             return START_NOT_STICKY
         }
 
@@ -60,7 +72,15 @@ class LiveInstallService : Service() {
                 tr("读取安装包失败", "Failed to read the APK"),
                 tr("暂存文件已丢失，请重新选择安装包", "The staged file is gone — pick the APK again")
             )
-            stopSelf()
+            if (adbRequest != null) {
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        rejectAdb(applicationContext, adbRequest.id, adbRequest.packageName)
+                        AdbStage.cleanup(applicationContext, adbRequest)
+                    }
+                    stopSelf()
+                }
+            } else stopSelf()
             return START_NOT_STICKY
         }
 
@@ -77,12 +97,17 @@ class LiveInstallService : Service() {
         job?.cancel()
         job = scope.launch {
             var keep = false
+            var adbHandled = false
             try {
                 keep = if (action == ACTION_START) {
-                    install(file, label, packageName, sourceUri, splits)
+                    install(file, label, packageName, sourceUri, splits, adbRequest).also {
+                        adbHandled = adbRequest != null
+                    }
                 } else if (Settings.get(this@LiveInstallService).autoInstallLive) {
                     // 开了「自动安装」：不问了，直接装
-                    install(file, label, packageName, sourceUri, splits)
+                    install(file, label, packageName, sourceUri, splits, adbRequest).also {
+                        adbHandled = adbRequest != null
+                    }
                 } else {
                     // 先解绑前台身份，否则这条提示会被「正在读取安装包」盖回去
                     detach()
@@ -90,7 +115,7 @@ class LiveInstallService : Service() {
                     // 应用提升胶囊，抢在这之前发就会「点了没反应」（再点一次才好）。
                     delay(400)
                     Notifications.showInstallPrompt(
-                        this@LiveInstallService, label, packageName, file, sourceUri, splits
+                        this@LiveInstallService, label, packageName, file, sourceUri, splits, adbRequest
                     )
                     true
                 }
@@ -98,6 +123,12 @@ class LiveInstallService : Service() {
                 Log.e(TAG, "flow failed", t)
                 InstallerLog.record(this@LiveInstallService, "LIVE", "实时通知安装流程异常", t)
                 Notifications.cancelProgress(this@LiveInstallService)
+                if (adbRequest != null && !adbHandled) {
+                    withContext(Dispatchers.IO) {
+                        rejectAdb(applicationContext, adbRequest.id, adbRequest.packageName)
+                        AdbStage.cleanup(applicationContext, adbRequest)
+                    }
+                }
             } finally {
                 if (!detached) {
                     runCatching {
@@ -116,7 +147,8 @@ class LiveInstallService : Service() {
         label: String,
         packageName: String,
         sourceUri: Uri?,
-        splits: List<File> = emptyList()
+        splits: List<File> = emptyList(),
+        adbRequest: AdbRequest? = null
     ): Boolean {
         val promoted = Notifications.canPromote(this)
         val settings = Settings.get(this)
@@ -142,7 +174,7 @@ class LiveInstallService : Service() {
         }
 
         if (sessionId == -1) {
-            fail(label, InstallEngine.Bus.outcome?.message ?: tr("创建安装会话失败", "Failed to create the install session"))
+            fail(label, InstallEngine.Bus.outcome?.message ?: tr("创建安装会话失败", "Failed to create the install session"), adbRequest)
             return false
         }
 
@@ -158,7 +190,7 @@ class LiveInstallService : Service() {
         }
 
         if (outcome == null) {
-            fail(label, tr("安装超时，系统没有返回结果", "Install timed out — the system returned no result"))
+            fail(label, tr("安装超时，系统没有返回结果", "Install timed out — the system returned no result"), adbRequest)
             return false
         }
         var result = outcome
@@ -168,7 +200,7 @@ class LiveInstallService : Service() {
             if (rootOutcome.success) result = result.copy(success = true, message = "Success")
         }
         if (!result.success) {
-            fail(label, result.message)
+            fail(label, result.message, adbRequest)
             return false
         }
 
@@ -179,17 +211,27 @@ class LiveInstallService : Service() {
         detach()
         Notifications.showInstalled(this, label, packageName, popup = settings.popupOnDone)
 
-        if (settings.deleteApkAfterInstall && sourceUri != null) {
+        if (adbRequest != null) {
+            withContext(Dispatchers.IO) { AdbStage.cleanup(applicationContext, adbRequest) }
+        } else if (settings.deleteApkAfterInstall && sourceUri != null) {
             withContext(Dispatchers.IO) { SourceCleaner.delete(this@LiveInstallService, sourceUri, null) }
         }
         // 只删自己的缓存副本，file:// 传进来的是用户原文件
         withContext(Dispatchers.IO) {
-            if (file.absolutePath.startsWith(cacheDir.absolutePath)) runCatching { file.delete() }
+            if (adbRequest == null && file.absolutePath.startsWith(cacheDir.absolutePath)) {
+                runCatching { file.delete() }
+            }
         }
         return true
     }
 
-    private fun fail(label: String, message: String) {
+    private suspend fun fail(label: String, message: String, adbRequest: AdbRequest?) {
+        if (adbRequest != null) {
+            withContext(Dispatchers.IO) {
+                rejectAdb(applicationContext, adbRequest.id, adbRequest.packageName)
+                AdbStage.cleanup(applicationContext, adbRequest)
+            }
+        }
         detach()
         Notifications.showFailed(this, label, message)
     }
@@ -225,8 +267,14 @@ class LiveInstallService : Service() {
         const val EXTRA_SPLITS = "com.panl.installer.extra.LIVE_SPLITS"
 
         /** 入口：Activity 已经把 APK 落到缓存，这里只传路径。 */
-        fun start(context: Context, info: ApkInfo, sourceUri: Uri?, autoStart: Boolean) {
-            startRaw(context, info.file, info.label, info.packageName, sourceUri, autoStart, info.splits)
+        fun start(
+            context: Context,
+            info: ApkInfo,
+            sourceUri: Uri?,
+            autoStart: Boolean,
+            adbRequest: AdbRequest? = null
+        ) {
+            startRaw(context, info.file, info.label, info.packageName, sourceUri, autoStart, info.splits, adbRequest)
         }
 
         /**
@@ -241,7 +289,8 @@ class LiveInstallService : Service() {
             packageName: String,
             sourceUri: Uri?,
             autoStart: Boolean,
-            splits: List<File> = emptyList()
+            splits: List<File> = emptyList(),
+            adbRequest: AdbRequest? = null
         ) {
             val intent = Intent(context, LiveInstallService::class.java)
                 .setAction(if (autoStart) ACTION_START else ACTION_PREPARE)
@@ -250,6 +299,7 @@ class LiveInstallService : Service() {
                 .putExtra(EXTRA_PACKAGE, packageName)
                 .putExtra(EXTRA_URI, sourceUri?.toString())
                 .putStringArrayListExtra(EXTRA_SPLITS, ArrayList(splits.map { it.absolutePath }))
+            adbRequest?.putTo(intent)
             runCatching { context.startForegroundService(intent) }
                 .onFailure { Log.e(TAG, "startForegroundService failed: ${it.javaClass.simpleName} ${it.message}") }
         }

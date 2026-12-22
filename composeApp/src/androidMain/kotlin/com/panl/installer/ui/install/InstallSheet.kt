@@ -574,7 +574,7 @@ private fun smoothStep(edge0: Float, edge1: Float, x: Float): Float {
 
 
 @Composable
-private fun ReadySheet(
+internal fun ReadySheet(
     info: ApkInfo,
     atBottom: Boolean,
     onClose: () -> Unit,
@@ -1119,7 +1119,7 @@ private fun FailedSheet(
                 modifier = Modifier.weight(1f),
                 style = PuiButtonStyle.Ghost
             )
-            if (state.info != null) {
+            if (state.info != null && controller.canRetry()) {
                 PuiButton(
                     text = tr("重试", "Retry"),
                     onClick = { controller.retry() },

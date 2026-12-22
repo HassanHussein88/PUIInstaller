@@ -21,6 +21,9 @@
     <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.DELETE_PACKAGES" />
     <uses-permission android:name="android.permission.READ_INSTALL_SESSIONS" />
+    <!-- ColorOS 的 ADB 请求在后台到达；只有系统授予这些权限时才能直接弹窗/回传取消。 -->
+    <uses-permission android:name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
+    <uses-permission android:name="oplus.permission.OPLUS_COMPONENT_SAFE" />
 
     <!-- 普通安装器能力 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -164,6 +167,22 @@
                     android:host="078" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".adb.ColorOsAdbReceiver"
+            android:permission="oplus.permission.OPLUS_COMPONENT_SAFE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="oplus.intent.action.OPLUS_INSTALL_FROM_ADB" />
+            </intent-filter>
+        </receiver>
+        <activity
+            android:name=".adb.AdbConfirmActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode"
+            android:theme="@style/Theme.PuiInstaller.Invisible" />
 
         <activity
             android:name=".ui.InstallActivity"

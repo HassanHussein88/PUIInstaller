@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import com.panl.installer.adb.AdbRequest
 import com.panl.installer.R
 import com.panl.installer.i18n.tr
 import com.panl.installer.ui.MainActivity
@@ -489,7 +490,8 @@ object Notifications {
         packageName: String,
         file: java.io.File,
         sourceUri: android.net.Uri?,
-        splits: List<java.io.File> = emptyList()
+        splits: List<java.io.File> = emptyList(),
+        adbRequest: AdbRequest? = null
     ) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         val startIntent = Intent(context, LiveInstallService::class.java)
@@ -502,20 +504,22 @@ object Notifications {
                 LiveInstallService.EXTRA_SPLITS,
                 ArrayList(splits.map { it.absolutePath })
             )
+        adbRequest?.putTo(startIntent)
         // 开了生物识别就先去认证中转站；否则直接叫服务（服务没有界面，弹不出认证框）
         val confirm = if (Settings.get(context).biometricBeforeInstall) {
+            val biometric = Intent(context, BiometricInstallActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(LiveInstallService.EXTRA_FILE, file.absolutePath)
+                .putExtra(LiveInstallService.EXTRA_LABEL, label)
+                .putExtra(LiveInstallService.EXTRA_PACKAGE, packageName)
+                .putExtra(LiveInstallService.EXTRA_URI, sourceUri?.toString())
+                .putStringArrayListExtra(
+                    LiveInstallService.EXTRA_SPLITS,
+                    ArrayList(splits.map { it.absolutePath })
+                )
+            adbRequest?.putTo(biometric)
             PendingIntent.getActivity(
-                context, 1001,
-                Intent(context, BiometricInstallActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    .putExtra(LiveInstallService.EXTRA_FILE, file.absolutePath)
-                    .putExtra(LiveInstallService.EXTRA_LABEL, label)
-                    .putExtra(LiveInstallService.EXTRA_PACKAGE, packageName)
-                    .putExtra(LiveInstallService.EXTRA_URI, sourceUri?.toString())
-                    .putStringArrayListExtra(
-                        LiveInstallService.EXTRA_SPLITS,
-                        ArrayList(splits.map { it.absolutePath })
-                    ),
+                context, 1001, biometric,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
         } else {
@@ -524,10 +528,14 @@ object Notifications {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
         }
-        val cancel = PendingIntent.getForegroundService(
+        val cancelIntent = Intent(context, LiveInstallService::class.java)
+            .setAction(LiveInstallService.ACTION_CANCEL)
+        adbRequest?.putTo(cancelIntent)
+        // 取消分支只收通知和清理 ADB 暂存，不会调用 startForeground()。
+        // 用 getForegroundService() 启动它会触发 FGS 启动超时崩溃。
+        val cancel = PendingIntent.getService(
             context, 1002,
-            Intent(context, LiveInstallService::class.java)
-                .setAction(LiveInstallService.ACTION_CANCEL),
+            cancelIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         // 两个按钮各用各的图标：安装 = 收件箱箭头，取消 = 撤销
