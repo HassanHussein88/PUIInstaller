@@ -307,15 +307,17 @@ fun InstallSheet(controller: InstallController, onClose: () -> Unit) {
                     // 只在收起状态量：展开时的尺寸是我们自己设的，记下来会把起点带偏
                     if (expandP == 0f) naturalH = with(densityObj) { it.height.toDp() }
                 }
+                // 圆角 clip 必须包在模糊层外面：如果先模糊再裁圆角，高斯核会把卡片内部的白色
+                // 采样到四角透明区，弹出确认框时圆角看起来像被「化开」了一圈白边（issue #15）。
+                // 裁孔避让不在这里做：展开后里面就是 InstallScreen，它自己会让开；
+                // 卡片再让一次就变成双倍偏移，整页会被推到右边去
+                .clip(shape)
                 // 删除确认弹出来时，整张卡片先糊掉：不然白底弹窗叠在白底卡片上分不出层次，
                 // 看起来像「弹窗被塞进了卡片里」（用户报的就是这个）
                 .puiCardBackdropBlur(
                     controller.deleteDialogVisible || controller.splitPickerOpen,
                     (settings.sheetBlurPx / density).dp
                 )
-                // 挖孔避让不在这里做：展开后里面就是 InstallScreen，它自己会让开；
-                // 卡片再让一次就变成双倍偏移，整页会被推到右边去
-                .clip(shape)
                 .background(
                     androidx.compose.ui.graphics.lerp(
                         MaterialTheme.colorScheme.surfaceContainerLowest,

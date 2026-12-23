@@ -487,7 +487,10 @@ class InstallController(
             val result = withContext(Dispatchers.IO) { stage(uri) }
             if (result !is ApkStaging.StageResult.Ok) {
                 val reason = (result as ApkStaging.StageResult.Failed).reason
-                InstallerLog.record(activity, "OPEN", "打开失败 uri=$uri 原因=$reason")
+                InstallerLog.record(
+                    activity, "OPEN", "打开失败 uri=$uri 原因=$reason",
+                    (result as ApkStaging.StageResult.Failed).cause
+                )
                 state = InstallUiState.Error(
                     tr("读取安装包失败", "Failed to read the APK"),
                     stageReason(reason, uri)
@@ -594,7 +597,7 @@ class InstallController(
     }
 
     /** 只有 content:// 才需要复制；file:// 直接读原文件，**不能**当成自己的暂存副本删掉。 */
-    private fun stage(uri: Uri): ApkStaging.StageResult {
+    private suspend fun stage(uri: Uri): ApkStaging.StageResult {
         val result = ApkStaging.stageEx(activity, uri)
         // 只有真复制到缓存的那份才由我们删；file:// 直接读原文件时绝不能删
         if (result is ApkStaging.StageResult.Ok && result.copied) stagedFile = result.file
@@ -612,8 +615,8 @@ class InstallController(
                 )
             ApkStaging.Reason.NO_PERMISSION ->
                 tr(
-                    "没有读取这个文件的权限。请给安装器「所有文件访问权限」，或把文件复制到「下载」目录再试。",
-                    "No permission to read this file. Grant \"All files access\" to the installer, or copy the file into Download and retry."
+                    "没有读取这个文件的权限：分享的应用没有把文件授权给安装器，并不是安装包损坏。请把文件保存到「下载」目录后重试，或点下面的按钮重新选择文件。",
+                    "The app that shared this file didn't grant the installer access to it — the APK isn't corrupted. Save the file to Download and retry, or pick it again below."
                 )
             ApkStaging.Reason.READ_ERROR ->
                 tr("读取文件时出错，可能空间不足或文件已损坏。", "Failed while reading the file — out of space, or the file is corrupted.")

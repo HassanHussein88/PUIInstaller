@@ -2,7 +2,9 @@ package com.panl.installer.core
 
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
 import java.io.File
 
 /**
@@ -40,7 +42,7 @@ object ApkStaging {
     sealed interface StageResult {
         /** @param copied 是否复制到了缓存（复制过的退出时要删，原文件不能删）。 */
         data class Ok(val file: File, val copied: Boolean) : StageResult
-        data class Failed(val reason: Reason) : StageResult
+        data class Failed(val reason: Reason, val cause: Throwable? = null) : StageResult
     }
 
     enum class Reason {
@@ -58,10 +60,10 @@ object ApkStaging {
     }
 
     /** @return 可直接读取的 APK 文件；失败返回 null。 */
-    fun stage(context: Context, uri: Uri, dirName: String = "staging"): File? =
+    suspend fun stage(context: Context, uri: Uri, dirName: String = "staging"): File? =
         (stageEx(context, uri, dirName) as? StageResult.Ok)?.file
 
-    fun stageEx(context: Context, uri: Uri, dirName: String = "staging"): StageResult {
+    suspend fun stageEx(context: Context, uri: Uri, dirName: String = "staging"): StageResult {
         val dir = File(context.cacheDir, dirName).apply { mkdirs() }
         // 清掉超过 6 小时的残留，避免缓存目录越堆越大
         val now = System.currentTimeMillis()
@@ -85,20 +87,170 @@ object ApkStaging {
             return StageResult.Ok(copy, copied = true)
         }
 
+        // provider 没授权时连 DISPLAY_NAME 都可能查不到；这时从 URI 还原出的
+        // 本地路径文件名仍然可靠，用它判断 .apk.1 支持开关和暂存名。
+        val directFile = directPathFromContentUri(uri)
         var name = displayName(context, uri)
             ?.substringAfterLast('/')
             ?.takeIf { it.isNotBlank() }
+            ?: directFile?.name
             ?: "package.apk"
         if (isApk1(name)) {
             if (!Settings.get(context).apk1Support) return StageResult.Failed(Reason.APK1_DISABLED)
             name = name.dropLast(2)
         }
         val target = File(dir, name)
-        return runCatching {
+        val failure = try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 target.outputStream().use { output -> input.copyTo(output, 512 * 1024) }
             } ?: return StageResult.Failed(Reason.NO_PERMISSION)
-            StageResult.Ok(target, copied = true)
-        }.getOrElse { StageResult.Failed(Reason.READ_ERROR) }
+            return StageResult.Ok(target, copied = true)
+        } catch (e: CancellationException) {
+            target.delete()
+            throw e
+        } catch (e: Throwable) {
+            target.delete()
+            e
+        }
+
+        // 分享方没把临时读权限交给安装器时（QQ 等应用的 FileProvider 很常见），
+        // 普通 openInputStream 会被系统直接拒绝。QQ 与系统「外部存储」的 URI
+        // 其实带着真实文件路径，安装器又有共享存储的读取权限，可以改读同一份
+        // 本地文件；这既不需要 root，也不改变文件名里的 .apk.1 处理。
+        if (isPermissionFailure(failure)) {
+            directFile?.let { direct ->
+                copyInto(direct, dir, name)?.let { copied ->
+                    InstallerLog.record(
+                        context, "OPEN",
+                        "共享流读取失败，已改读本地文件 $direct（${failureSummary(failure)}）"
+                    )
+                    return StageResult.Ok(copied, copied = true)
+                }
+            }
+        }
+
+        // 真正位于其他应用私有目录（如 QQ 的 Android/data/.../cache/share）里的共享文件
+        // 无法直接读。有 root 时由 root 通过原 URI 读取，避免绕过 provider 自己解析路径。
+        // 只对 FileProvider 的安装包/压缩包启用，不能拿 root 去读任意 provider 的无授权内容。
+        // 用户拒绝授权或没有 root 时继续返回失败，不会卡住。
+        if (isPermissionFailure(failure) && canUseRootFallback(context, uri)) {
+            target.delete()
+            if (copyContentUriAsRoot(uri, target)) {
+                InstallerLog.record(
+                    context, "OPEN",
+                    "共享流无读取权限，已用 root 读取并暂存到 ${target.name}（${failureSummary(failure)}）"
+                )
+                return StageResult.Ok(target, copied = true)
+            }
+            target.delete()
+        }
+        return StageResult.Failed(if (isPermissionFailure(failure)) Reason.NO_PERMISSION else Reason.READ_ERROR, failure)
+    }
+
+    /** 判断异常链里是否明确是跨应用读取权限问题，而不是磁盘/损坏错误。 */
+    private fun isPermissionFailure(error: Throwable?): Boolean {
+        var current = error
+        var depth = 0
+        while (current != null && depth++ < 8) {
+            if (current is SecurityException) return true
+            val message = current.message?.lowercase().orEmpty()
+            if (
+                "permission denial" in message || "permission denied" in message ||
+                "eacces" in message || "not exported" in message ||
+                "requires the provider" in message || "granturipermission" in message
+            ) return true
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun failureSummary(error: Throwable): String {
+        val message = error.message?.replace(Regex("\\s+"), " ")?.take(240)
+        return error.javaClass.simpleName + if (message.isNullOrBlank()) "" else ": $message"
+    }
+
+    private val ROOT_FALLBACK_SUFFIXES = listOf(".apk", ".apk.1", ".apks", ".xapk", ".apkm", ".zip")
+
+    /**
+     * root 兜底只处理「FileProvider + 安装包/压缩包文件名」：
+     * 前者说明 provider 本来就在向外分享文件，只是分享方没把本次读权限交过来；
+     * 后者确保不会借 root 读取与安装无关的任意私有内容。
+     */
+    private fun canUseRootFallback(context: Context, uri: Uri): Boolean {
+        val authority = uri.authority?.takeIf { it.isNotBlank() } ?: return false
+        val provider = runCatching {
+            context.packageManager.resolveContentProvider(authority, 0)
+        }.getOrNull() ?: return false
+        if (!provider.name.orEmpty().endsWith("FileProvider")) return false
+        val name = uri.lastPathSegment?.lowercase().orEmpty()
+        return ROOT_FALLBACK_SUFFIXES.any { name.endsWith(it) }
+    }
+
+    /**
+     * 从已知带有真实路径的 content:// 还原本地文件。
+     *
+     * 只允许共享存储里的文件，并明确排除 Android/data、Android/obb：
+     * 私有目录仍必须走 provider/root，不能因为 URI 可伪造而读到别处。
+     */
+    private fun directPathFromContentUri(uri: Uri): File? {
+        if (uri.scheme != "content") return null
+        val segments = uri.pathSegments ?: return null
+        if (uri.authority == "com.android.externalstorage.documents") {
+            val index = segments.indexOf("document")
+            if (index < 0) return null
+            val docId = segments.getOrNull(index + 1) ?: return null
+            val colon = docId.indexOf(':')
+            if (colon <= 0) return null
+            val volume = docId.substring(0, colon)
+            if (!Regex("[A-Za-z0-9_-]+").matches(volume)) return null
+            val root = if (volume.equals("primary", true)) {
+                Environment.getExternalStorageDirectory()
+            } else {
+                File("/storage", volume)
+            }
+            val relative = docId.substring(colon + 1)
+            return safeSharedFile(root, relative)
+        }
+        // QQ / 部分微信版本：/external_files/storage/emulated/0/...；
+        // FileProvider 配置的 root 是 "/"，URI 里的路径就是共享存储真实路径。
+        if (segments.size > 2 && segments[0] == "external_files" && segments[1] == "storage") {
+            return safeSharedFile(File("/"), segments.drop(1).joinToString("/"))
+        }
+        return null
+    }
+
+    private fun safeSharedFile(root: File, relative: String): File? {
+        if (relative.isBlank()) return null
+        val file = runCatching { File(root, relative).canonicalFile }.getOrNull() ?: return null
+        val rootPath = runCatching { root.canonicalPath }.getOrNull() ?: return null
+        if (!file.path.startsWith(rootPath.trimEnd('/') + "/")) return null
+        if (!file.path.startsWith("/storage/")) return null
+        val parts = file.path.split('/')
+        // Android/data 与 Android/obb 是其他应用的私有外部目录，即使安装器
+        // 持有「所有文件访问权限」也不应绕过 provider 去读。
+        if (parts.zipWithNext().any { (a, b) -> a == "Android" && (b == "data" || b == "obb") }) return null
+        return file.takeIf { it.isFile }
+    }
+
+    /** 单引号包裹，确保来自不可信 intent 的 URI 不能给 root shell 注入命令。 */
+    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    /**
+     * 私有 FileProvider 目录里的文件，没有 URI 授权时只能让 root 通过原 URI 读取。
+     * RootShell 使用现有 `su -c`（与刷模块同一套 root 能力）；没有 root / 被拒绝时
+     * 很快返回 false。先让应用自己创建目标文件，保证写完后属主仍是安装器、可正常读取。
+     */
+    private suspend fun copyContentUriAsRoot(uri: Uri, target: File): Boolean {
+        target.delete()
+        val created = runCatching { target.createNewFile() }.getOrDefault(false)
+        if (!created) return false
+        val command = "content read --uri ${shellQuote(uri.toString())} > ${shellQuote(target.absolutePath)}"
+        val (ok, _) = RootShell.run(command, timeoutSec = 20)
+        // content 命令失败时也可能返回 0（错误打在输出里），所以以目标文件是否真的有字节为准。
+        if (!ok || target.length() <= 0L) {
+            target.delete()
+            return false
+        }
+        return true
     }
 }
