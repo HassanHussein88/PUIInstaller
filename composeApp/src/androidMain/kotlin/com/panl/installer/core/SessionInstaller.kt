@@ -70,10 +70,11 @@ object SessionInstaller {
             return InstallEngine.Outcome(false, null, "staged apk not readable", -1)
         }
         val paths = apks.joinToString(" ") { "'${it.absolutePath}'" }
+        // -t：允许 testOnly 包；别人创建的会话没带这个标志时靠它兜底
         val command = if (apks.size == 1) {
-            "pm install -r -d $paths"
+            "pm install -r -d -t $paths"
         } else {
-            "pm install-multiple -r -d $paths"
+            "pm install-multiple -r -d -t $paths"
         }
         val (ok, out) = RootShell.run(command)
         val success = ok && out.contains("Success")

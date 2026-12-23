@@ -21,6 +21,12 @@
     <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.DELETE_PACKAGES" />
     <uses-permission android:name="android.permission.READ_INSTALL_SESSIONS" />
+    <!-- Android 15+：PackageInstallerService 建会话时会检查调用方是否持有该签名权限，
+         没有就把 INSTALL_ALLOW_TEST 标志清掉，testOnly 包永远 INSTALL_FAILED_TEST_ONLY。
+         替换系统安装器后签名沿用原厂安装器（priv-app 白名单/原签名），声明即可获得。 -->
+    <uses-permission
+        android:name="android.permission.INSTALL_TEST_ONLY_PACKAGE"
+        tools:ignore="ProtectedPermissions" />
     <!-- ColorOS 的 ADB 请求在后台到达；只有系统授予这些权限时才能直接弹窗/回传取消。 -->
     <uses-permission android:name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
     <uses-permission android:name="oplus.permission.OPLUS_COMPONENT_SAFE" />

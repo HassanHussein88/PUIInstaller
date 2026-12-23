@@ -53,6 +53,8 @@ data class ApkInfo(
     /** 分片名（manifest 的 split=），拿不到就用文件名推。 */
     val splitName: String? = null,
     val isDebuggable: Boolean,
+    /** AndroidManifest 里 android:testOnly="true" 的测试包。 */
+    val isTestOnly: Boolean = false,
     val isSystemApp: Boolean,
     val installLocation: Int,
     /** 欧加系（OPPO/一加/realme）OSDK 目标区间，来自 AndroidManifest 的 meta-data。 */
@@ -213,6 +215,7 @@ object ApkInspector {
             signers = signers,
             installed = installed,
             isDebuggable = (ai.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0,
+            isTestOnly = (ai.flags and ApplicationInfo.FLAG_TEST_ONLY) != 0,
             isSystemApp = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
             installLocation = pi.installLocation,
             isXposedModule = ai.metaData

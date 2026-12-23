@@ -176,6 +176,11 @@ private fun CorePatchScreen(onClose: () -> Unit) {
                         subtitle = tr("安装时不跑校验代理", "Skip the install verification agent")
                     )
                     CorePatchSwitch(
+                        key = Config.BYPASS_TEST_ONLY,
+                        title = tr("允许安装 testOnly 测试包", "Allow testOnly packages"),
+                        subtitle = tr("放行系统对 testOnly 包的拦截", "Let test-only builds install")
+                    )
+                    CorePatchSwitch(
                         key = Config.BYPASS_BLOCK,
                         title = tr("忽略安装拦截", "Bypass install blocks"),
                         subtitle = tr("绕过阻止安装的判定", "Ignore install-block decisions"),

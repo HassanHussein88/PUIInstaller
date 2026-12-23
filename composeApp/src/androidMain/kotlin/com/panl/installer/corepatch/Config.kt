@@ -12,6 +12,7 @@ object Config {
     const val ALLOW_HIDDEN_APIS_FOR_SYSTEM_APPS = "allow_hidden_apis_for_system_apps"
     const val BYPASS_SHARED_USER = "bypass_shared_user"
     const val DISABLE_VERIFICATION_AGENT = "disable_verification_agent"
+    const val BYPASS_TEST_ONLY = "bypass_test_only"
     const val BYPASS_BLOCK = "bypass_block"
 
     /** 模块把开关状态发布到 Settings.Global 的这个键里，给应用侧读。 */
@@ -25,6 +26,7 @@ object Config {
         USE_PREVIOUS_SIGNATURES,
         ALLOW_HIDDEN_APIS_FOR_SYSTEM_APPS,
         BYPASS_SHARED_USER,
+        BYPASS_TEST_ONLY,
         BYPASS_BLOCK
     )
 
@@ -73,6 +75,10 @@ object Config {
 
     fun isDisableVerificationAgentEnabled(): Boolean {
         return prefs.getBoolean(DISABLE_VERIFICATION_AGENT, false)
+    }
+
+    fun isBypassTestOnlyEnabled(): Boolean {
+        return prefs.getBoolean(BYPASS_TEST_ONLY, false)
     }
 
     fun isBypassBlockEnabled(): Boolean {
