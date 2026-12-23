@@ -62,12 +62,32 @@ object VerificationBypass {
 
     /** 会话参数里塞隐藏安装标志位（INSTALL_ALLOW_TEST 等）。 */
     fun addInstallFlag(params: PackageInstaller.SessionParams, flag: Int): Boolean {
-        return runCatching {
+        val byField = runCatching {
             val field = params.javaClass.getDeclaredField("installFlags")
             field.isAccessible = true
             val current = field.getInt(params)
             field.setInt(params, current or flag)
             true
+        }.getOrDefault(false)
+        if (byField) return true
+        // 备用：Android 16+ 有 @TestApi 的 setInstallFlagAllowTest() 方法
+        if ((flag and INSTALL_ALLOW_TEST) != 0) {
+            return runCatching {
+                params.javaClass.getMethod("setInstallFlagAllowTest").invoke(params)
+                true
+            }.onFailure { Log.w(TAG, "setInstallFlagAllowTest failed", it) }.getOrDefault(false)
+        }
+        return false
+    }
+
+    private const val INSTALL_ALLOW_TEST = 0x00000004
+
+    /** 是否持有 INSTALL_TEST_ONLY_PACKAGE（Android 15+ 的签名权限）。 */
+    fun hasTestOnlyPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 35) return true
+        return runCatching {
+            context.checkSelfPermission("android.permission.INSTALL_TEST_ONLY_PACKAGE") ==
+                PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
     }
 

@@ -62,6 +62,8 @@ object InstallEngine {
         val statusCode: Int,
         /** 系统是因为「版本低于已安装版本」拒的，可以走 root 兜底。 */
         val downgradeBlocked: Boolean = false,
+        /** 系统是因为 testOnly 包被拒的，可以走 root `pm install -t` 兜底。 */
+        val testOnlyBlocked: Boolean = false,
         val at: Long = System.currentTimeMillis()
     )
 
@@ -88,6 +90,12 @@ object InstallEngine {
     ): Int = withContext(Dispatchers.IO) {
         val installer = context.packageManager.packageInstaller
         val installerPkg = resolveInstallerPackage(context)
+        // testOnly 测试包必须带 INSTALL_ALLOW_TEST，否则系统直接 INSTALL_FAILED_TEST_ONLY
+        val testOnlyApk = isTestOnlyApk(context, apk)
+        if (testOnlyApk) {
+            Log.i(TAG, "testOnly apk: $packageName, INSTALL_TEST_ONLY_PACKAGE=" +
+                VerificationBypass.hasTestOnlyPermission(context))
+        }
         var sessionId = -1
         try {
             val params = PackageInstaller.SessionParams(
@@ -124,6 +132,9 @@ object InstallEngine {
                     if (Build.VERSION.SDK_INT >= 33) {
                         runCatching { setPackageSource(PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE) }
                     }
+                    // 安全模式不主动加「测试包」标志；但真正是 testOnly 的包不加必被拒，
+                    // 只对这类包补上，普通包维持安全模式原来的策略。
+                    if (testOnlyApk) VerificationBypass.addInstallFlag(this, 0x00000004)
                 } else {
                     runCatching { setInstallerPackageName(installerPkg) }
                     if (Build.VERSION.SDK_INT >= 33) {
@@ -226,30 +237,92 @@ object InstallEngine {
         }
     }
 
+    /** testOnly 包判定：直接读 APK 的 ApplicationInfo 标志位。 */
+    private fun isTestOnlyApk(context: Context, apk: File): Boolean = runCatching {
+        val pm = context.packageManager
+        val info = if (Build.VERSION.SDK_INT >= 33) {
+            pm.getPackageArchiveInfo(apk.absolutePath, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageArchiveInfo(apk.absolutePath, 0)
+        }
+        val flags = info?.applicationInfo?.flags ?: 0
+        (flags and android.content.pm.ApplicationInfo.FLAG_TEST_ONLY) != 0
+    }.onFailure { Log.w(TAG, "isTestOnlyApk failed", it) }.getOrDefault(false)
+
+    private fun shQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
     /**
-     * 系统拒绝降级时的兜底：用 root 直接 `pm install -r -d`。
+     * 系统拒绝降级 / testOnly 时的兜底：用 root 直接 `pm install -r -d -t`。
      *
      * 核心破解的 checkDowngrade hook 在某些 ROM 上会被别的模块（例如 LuckyTool）
-     * 的替换式 hook 顶掉，这时 `INSTALL_ALLOW_DOWNGRADE` 反而最可靠。
+     * 的替换式 hook 顶掉，这时 `INSTALL_ALLOW_DOWNGRADE` 反而最可靠；
+     * testOnly 包没有 `INSTALL_TEST_ONLY_PACKAGE` 权限时也会被系统清掉放行标志，
+     * root 的 `pm install -t` 走 shell/root 分支不受该权限检查影响。
+     * 支持分片：有 splits 时走 `pm install-multiple`，base 放最前面。
      */
-    suspend fun installAsRoot(context: Context, apk: File): Outcome {
+    suspend fun installAsRoot(
+        context: Context,
+        apk: File,
+        splits: List<File> = emptyList()
+    ): Outcome {
         // system_server 读不了 /data/user/0/<app>/cache 和 /sdcard，先落到 /data/local/tmp
-        val tmp = "/data/local/tmp/pui_root_install.apk"
-        val (copied, copyOut) = RootShell.run("cp '${apk.absolutePath}' $tmp && chmod 644 $tmp")
+        val tmpDir = "/data/local/tmp/pui_root_install"
+        // 分片用序号命名，避开原始文件名里的空格/引号，省得 shell 转义出问题
+        val payload = buildList {
+            add("base.apk" to apk)
+            splits.forEachIndexed { i, f -> add("split_$i.apk" to f) }
+        }
+        val copyCmd = buildString {
+            append("rm -rf ").append(tmpDir).append(" && mkdir -p ").append(tmpDir)
+            payload.forEach { (name, file) ->
+                append(" && cp ").append(shQuote(file.absolutePath))
+                    .append(" ").append(tmpDir).append("/").append(name)
+            }
+            append(" && chmod 644 ").append(tmpDir).append("/*")
+        }
+        val (copied, copyOut) = RootShell.run(copyCmd)
         if (!copied) {
             Log.w(TAG, "installAsRoot: copy failed ${copyOut.take(120)}")
             return Outcome(false, null, copyOut.ifBlank { "copy failed" }, -1)
         }
-        val (ok, out) = RootShell.run("pm install -r -d $tmp")
-        RootShell.run("rm -f $tmp")
+        val paths = payload.joinToString(" ") { tmpDir + "/" + it.first }
+        // -t：允许 testOnly 包；同时保留 -d（允许降级）和 -r（覆盖安装）
+        val command = if (payload.size == 1) {
+            "pm install -r -d -t $paths"
+        } else {
+            "pm install-multiple -r -d -t $paths"
+        }
+        val (ok, out) = RootShell.run(command)
+        RootShell.run("rm -rf $tmpDir")
         val success = ok && out.contains("Success")
-        Log.i(TAG, "installAsRoot: ok=$ok success=$success out=${out.take(120)}")
+        Log.i(TAG, "installAsRoot: ok=$ok success=$success splits=${splits.size} out=${out.take(160)}")
         return Outcome(
             success = success,
             packageName = null,
             message = if (success) "Success" else out.ifBlank { "root install failed" },
             statusCode = if (success) 0 else -1
         )
+    }
+
+    /**
+     * 系统拒绝后的 ROOT 兜底。
+     *
+     * testOnly 拒绝总会试（`pm install -t` 走 root/shell 分支，不受签名权限限制）；
+     * 降级拒绝只在核心破解已接入系统框架时试（避免没装 LSPosed 也弹 root）。
+     */
+    suspend fun fallbackAsRootIfNeeded(
+        context: Context,
+        apk: File,
+        splits: List<File> = emptyList(),
+        outcome: Outcome,
+        corePatchActive: Boolean
+    ): Outcome = withContext(Dispatchers.IO) {
+        if (outcome.success) return@withContext outcome
+        val tryRoot = outcome.testOnlyBlocked || (outcome.downgradeBlocked && corePatchActive)
+        if (!tryRoot) return@withContext outcome
+        val rootOutcome = installAsRoot(context, apk, splits)
+        if (rootOutcome.success) outcome.copy(success = true, message = "Success") else outcome
     }
 
     object UninstallBus {

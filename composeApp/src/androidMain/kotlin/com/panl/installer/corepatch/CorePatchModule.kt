@@ -19,6 +19,7 @@ import com.panl.installer.corepatch.hook.ScanPackageUtilsHook
 import com.panl.installer.corepatch.hook.SharedUserSettingHook
 import com.panl.installer.corepatch.hook.SigningDetailsHook
 import com.panl.installer.corepatch.hook.StrictJarVerifierHook
+import com.panl.installer.corepatch.hook.TestOnlyHook
 import com.panl.installer.corepatch.hook.VerificationParamsHook
 import com.panl.installer.corepatch.hook.VerifyingSessionHook
 
@@ -54,6 +55,7 @@ class CorePatchModule : XposedModule() {
             SharedUserSettingHook,
             SigningDetailsHook,
             StrictJarVerifierHook,
+            TestOnlyHook,
             VerificationParamsHook,
             VerifyingSessionHook,
         )

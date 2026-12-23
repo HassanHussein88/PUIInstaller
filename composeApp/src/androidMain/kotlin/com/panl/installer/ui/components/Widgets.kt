@@ -625,6 +625,10 @@ fun InstallInfoChips(
         if (info.isXposedModule) {
             add(tr("LSP 模块", "LSP module") to InfoChipTone.Neutral)
         }
+        // android:testOnly="true" 的调试包：普通安装器会被系统拒，这里明确标出来
+        if (info.isTestOnly) {
+            add(tr("testOnly 测试包", "testOnly build") to InfoChipTone.Warning)
+        }
         // 安装来源：显示发起安装的应用包名（如 com.android.vending），开关在「来源预设」页
         if (showSource) {
             info.sourcePackage?.let { add(it to InfoChipTone.Neutral) }

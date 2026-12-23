@@ -177,6 +177,21 @@ LibChecker 里点应用图标 → 用本安装器打开 → 直接进「应用�
 | 渠道 | 专用 `install_live`（IMPORTANCE_DEFAULT）；结果通知仍走 `install_status`（LOW，发完即走） |
 | 开关 | 设置 → 通知 → 安装进度实时活动 |
 
+### 8. testOnly 测试包安装
+
+`AndroidManifest.xml` 里 `android:testOnly="true"` 的包会被系统按 `INSTALL_FAILED_TEST_ONLY` 拒绝，
+本安装器从三层放行：
+
+- **会话标志**：写 `SessionParams` 时补 `INSTALL_ALLOW_TEST`（安全模式也只对真正的 testOnly 包补）；
+- **签名权限**：清单声明 `android.permission.INSTALL_TEST_ONLY_PACKAGE`（Android 15+ 建会话时
+  没有该权限会被 PMS 清掉 `INSTALL_ALLOW_TEST`）；替换系统安装器后沿用原安装器签名即可获得；
+- **兜底**：结果收到 `INSTALL_FAILED_TEST_ONLY` 时用 ROOT 执行 `pm install -r -d -t`（分片走
+  `pm install-multiple`）；外部会话转交安装的 `pm install` 路径也带 `-t`；
+- **核心破解**：`corepatch` 新增 `TestOnlyHook`，在本安装器发起的安装请求上补
+  `INSTALL_ALLOW_TEST`，核心破解页有「允许安装 testOnly 测试包」总开关可全局放行。
+
+安装页会为 testOnly 包显示「testOnly 测试包」胶囊。
+
 ---
 
 ## 三、构建与签名

@@ -194,10 +194,15 @@ class LiveInstallService : Service() {
             return false
         }
         var result = outcome
-        // 降级被系统拒：核心破解 hook 可能被别的模块顶掉，用 root 兜底
-        if (!result.success && result.downgradeBlocked && CorePatchPrefs.activeInSystem) {
-            val rootOutcome = withContext(Dispatchers.IO) { InstallEngine.installAsRoot(this@LiveInstallService, file) }
-            if (rootOutcome.success) result = result.copy(success = true, message = "Success")
+        // 降级 / testOnly 被系统拒：用 root 兜底
+        if (!result.success) {
+            result = InstallEngine.fallbackAsRootIfNeeded(
+                context = this@LiveInstallService,
+                apk = file,
+                splits = splits,
+                outcome = result,
+                corePatchActive = CorePatchPrefs.activeInSystem
+            )
         }
         if (!result.success) {
             fail(label, result.message, adbRequest)

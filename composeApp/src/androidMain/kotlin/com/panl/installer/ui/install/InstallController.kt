@@ -749,8 +749,17 @@ class InstallController(
                 bad += info.label.ifBlank { out.name }
                 return@forEach
             }
-            val outcome = withTimeoutOrNull(180_000) {
+            var outcome = withTimeoutOrNull(180_000) {
                 snapshotFlow { InstallEngine.Bus.outcome }.filterNotNull().first()
+            }
+            if (outcome != null && !outcome.success) {
+                outcome = InstallEngine.fallbackAsRootIfNeeded(
+                    context = activity,
+                    apk = info.file,
+                    splits = info.pickedSplits(),
+                    outcome = outcome,
+                    corePatchActive = CorePatchPrefs.activeInSystem
+                )
             }
             if (outcome?.success == true) ok += info.label.ifBlank { out.name }
             else bad += info.label.ifBlank { out.name }
@@ -990,15 +999,16 @@ class InstallController(
             var outcome = withTimeoutOrNull(180_000) {
                 snapshotFlow { InstallEngine.Bus.outcome }.filterNotNull().first()
             }
-            // 系统以「版本低于已安装版本」拒绝时，核心破解的 hook 可能被别的模块顶掉，
-            // 用 root 直接 pm install -r -d 兜底（INSTALL_ALLOW_DOWNGRADE 最可靠）
-            if (outcome != null && !outcome.success && outcome.downgradeBlocked &&
-                CorePatchPrefs.activeInSystem
-            ) {
-                val rootOutcome = withContext(Dispatchers.IO) {
-                    InstallEngine.installAsRoot(activity, info.file)
-                }
-                if (rootOutcome.success) outcome = outcome.copy(success = true, message = "Success")
+            // 系统拒绝安装时兜底：降级（核心破解 hook 可能被别的模块顶掉）或
+            // testOnly 包被清掉放行标志，都用 root 的 pm install -d/-t 再试一次。
+            if (outcome != null && !outcome.success) {
+                outcome = InstallEngine.fallbackAsRootIfNeeded(
+                    context = activity,
+                    apk = info.file,
+                    splits = info.pickedSplits(),
+                    outcome = outcome,
+                    corePatchActive = CorePatchPrefs.activeInSystem
+                )
             }
             if (outcome == null) {
                 val message = tr("安装超时，系统没有返回结果", "Install timed out — the system returned no result")
@@ -1224,7 +1234,7 @@ class InstallController(
             InstallEngine.Bus.outcome = null
 
             val committed = withContext(Dispatchers.IO) { commitOwnSession(confirm) }
-            val outcome: InstallEngine.Outcome? = if (committed) {
+            var outcome: InstallEngine.Outcome? = if (committed) {
                 withTimeoutOrNull(180_000) {
                     snapshotFlow { InstallEngine.Bus.outcome }.filterNotNull().first()
                 }
@@ -1249,6 +1259,16 @@ class InstallController(
                     tr("安装超时，系统没有返回结果", "Install timed out — the system returned no result")
                 )
                 return@launch
+            }
+            // 自己提交的会话也可能因为 testOnly / 降级被拒，同样走 root 兜底
+            if (committed && !outcome.success && info != null) {
+                outcome = InstallEngine.fallbackAsRootIfNeeded(
+                    context = activity,
+                    apk = info.file,
+                    splits = info.pickedSplits(),
+                    outcome = outcome,
+                    corePatchActive = CorePatchPrefs.activeInSystem
+                )
             }
             if (!outcome.success) {
                 stopProgress()
@@ -1684,10 +1704,15 @@ class InstallController(
         var outcome = withTimeoutOrNull(180_000) {
             snapshotFlow { InstallEngine.Bus.outcome }.filterNotNull().first()
         }
-        // 版本更低被系统拒时，核心破解的 hook 可能被别的模块顶掉，用 root 兜底
-        if (outcome != null && !outcome.success && outcome.downgradeBlocked && CorePatchPrefs.activeInSystem) {
-            val rootOutcome = withContext(Dispatchers.IO) { InstallEngine.installAsRoot(activity, info.file) }
-            if (rootOutcome.success) outcome = outcome.copy(success = true, message = "Success")
+        // 版本更低 / testOnly 被系统拒时走 root 兜底
+        if (outcome != null && !outcome.success) {
+            outcome = InstallEngine.fallbackAsRootIfNeeded(
+                context = activity,
+                apk = info.file,
+                splits = info.pickedSplits(),
+                outcome = outcome,
+                corePatchActive = CorePatchPrefs.activeInSystem
+            )
         }
         val result = outcome ?: return false to tr("安装超时", "Install timed out")
         InstallerLog.record(

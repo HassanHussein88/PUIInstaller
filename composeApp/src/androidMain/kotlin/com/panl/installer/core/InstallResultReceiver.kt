@@ -36,7 +36,8 @@ class InstallResultReceiver : BroadcastReceiver() {
             packageName = packageName,
             message = message,
             statusCode = status,
-            downgradeBlocked = !success && rawMessage.contains("VERSION_DOWNGRADE")
+            downgradeBlocked = !success && rawMessage.contains("VERSION_DOWNGRADE"),
+            testOnlyBlocked = !success && rawMessage.contains("INSTALL_FAILED_TEST_ONLY")
         )
 
         // 结果通知统一由 InstallController / LiveInstallService 按「通知样式」发，
