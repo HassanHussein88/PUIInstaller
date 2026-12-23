@@ -9,6 +9,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +48,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import android.widget.Toast
 
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -113,8 +116,12 @@ fun InstallScreen(controller: InstallController, onClose: () -> Unit) {
 
     val settings = Settings.get(LocalContext.current)
     val density = LocalDensity.current.density
+    // 横屏手机 / 矮窗口：高度只有 360dp 左右，顶部模糊带会吃掉近五分之一的可用高度。
+    // 这时关掉顶部模糊与渐隐，正文直接从状态栏下面开始；就绪态同时改成左右两栏。
+    val landscapeCompact = isShortLandscapeWindow()
     // 和 PUI Demo 主页完全一致：状态栏 + 64dp
     val blurH = rememberPuiTopBlurHeight()
+    val showTopBlur = settings.blurEnabled && !landscapeCompact
 
     Box(
         Modifier
@@ -132,7 +139,7 @@ fun InstallScreen(controller: InstallController, onClose: () -> Unit) {
             Modifier
                 .fillMaxSize()
                 .then(
-                    if (settings.blurEnabled) {
+                    if (showTopBlur) {
                         Modifier.puiProgressiveTopBlur(
                             height = blurH,
                             maxRadius = (settings.topBlurPx / density).dp
@@ -211,7 +218,11 @@ fun InstallScreen(controller: InstallController, onClose: () -> Unit) {
                         iconPainter = painterResource(R.drawable.ic_direct_inbox)
                     )
 
-                    is InstallUiState.Ready -> ReadyBody(st.info, controller, onClose, topPad = blurH)
+                    is InstallUiState.Ready -> ReadyBody(
+                        st.info, controller, onClose,
+                        topPad = blurH,
+                        landscape = landscapeCompact
+                    )
 
                     is InstallUiState.Installing -> InstallingBody(st, controller, onClose)
 
@@ -243,7 +254,7 @@ fun InstallScreen(controller: InstallController, onClose: () -> Unit) {
         }
 
         // 顶部渐隐：内容滚进模糊区时自然消失（Demo 里也是叠在内容层之上）
-        if (settings.blurEnabled) PuiTopFade(height = blurH)
+        if (showTopBlur) PuiTopFade(height = blurH)
     }
 
     if (controller.deleteDialogVisible) {
@@ -267,8 +278,13 @@ private fun ReadyBody(
     info: ApkInfo,
     controller: InstallController,
     onClose: () -> Unit,
-    topPad: Dp
+    topPad: Dp,
+    landscape: Boolean = false
 ) {
+    if (landscape) {
+        ReadyBodyLandscape(info, controller, onClose)
+        return
+    }
     val settings = Settings.get(LocalContext.current)
     val relation = info.relation
     val title = when (relation) {
@@ -290,7 +306,7 @@ private fun ReadyBody(
                 bottom = 40.dp
             )
         ) {
-                item { AppHeader(info) { controller.openSplitPicker() } }
+                item { AppHeader(info, onPickSplits = { controller.openSplitPicker() }) }
                 item {
                     Spacer(Modifier.height(18.dp))
                     VersionCompareCard(info)
@@ -328,16 +344,90 @@ private fun ReadyBody(
     }
 }
 
+/**
+ * 横屏全屏就绪页：左列应用身份，右列版本 / 签名 / 详情独立滚动，底部操作栏固定。
+ * 竖屏的顶部模糊带在横屏矮窗口里太占地方（约 70dp），所以 `InstallScreen` 在这种窗口下
+ * 会关掉顶部模糊与渐隐，这里直接从状态栏下面开始排。
+ */
 @Composable
-private fun AppHeader(info: ApkInfo, onPickSplits: () -> Unit = {}) {
+private fun ReadyBodyLandscape(
+    info: ApkInfo,
+    controller: InstallController,
+    onClose: () -> Unit
+) {
+    val settings = Settings.get(LocalContext.current)
+    val relation = info.relation
+    val primaryText = when (relation) {
+        VersionRelation.UPDATE -> tr("更新", "Update")
+        VersionRelation.DOWNGRADE -> tr("降级安装", "Downgrade")
+        VersionRelation.REINSTALL -> tr("重新安装", "Reinstall")
+        VersionRelation.NEW -> tr("安装", "Install")
+    }
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        Row(
+            Modifier.weight(1f).fillMaxWidth()
+                .padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp)
+        ) {
+            // 左列内容比可用高度高时自身可滚（极长应用名 / 多分包），正常情况居中显示
+            Box(
+                Modifier.weight(0.82f).fillMaxHeight(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    AppHeader(
+                        info,
+                        onPickSplits = { controller.openSplitPicker() },
+                        compact = true
+                    )
+                }
+            }
+            Box(Modifier.weight(1.18f).fillMaxHeight()) {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item { VersionCompareCard(info) }
+                    item { SignerCard(info.primarySigner, settings.warnAospSignature) }
+                    item { DetailsCard(info) }
+                    if (info.permissions.isNotEmpty()) {
+                        item { PermissionsCard(info) }
+                    }
+                }
+                PuiBottomFade(28.dp, color = MaterialTheme.colorScheme.background)
+            }
+        }
+        BottomActionBar(
+            primaryText = primaryText,
+            onPrimary = { controller.startInstall() },
+            secondaryText = tr("取消", "Cancel"),
+            onSecondary = onClose,
+            modifier = Modifier.navigationBarsPadding()
+        )
+    }
+}
+
+/** 横屏手机 / 矮桌面窗口：高度只有 360dp 左右，要收紧图标和间距，避免居中内容顶出状态栏。 */
+@Composable
+private fun isShortLandscapeWindow(): Boolean {
+    val c = LocalConfiguration.current
+    return c.screenHeightDp < 480 && c.screenWidthDp >= 600
+}
+
+@Composable
+private fun AppHeader(info: ApkInfo, onPickSplits: () -> Unit = {}, compact: Boolean = false) {
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(top = 6.dp),
+            .padding(top = if (compact) 0.dp else 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        AppIconView(info.icon, 76.dp)
-        Spacer(Modifier.height(12.dp))
+        AppIconView(info.icon, if (compact) 60.dp else 76.dp)
+        Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
         Text(
             info.label,
             style = MaterialTheme.typography.headlineSmall,
@@ -346,20 +436,20 @@ private fun AppHeader(info: ApkInfo, onPickSplits: () -> Unit = {}) {
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(if (compact) 2.dp else 4.dp))
         MarqueeText(
             text = info.packageName,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             alignment = Alignment.Center
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
         // 版本关系徽标只留在下面的版本卡里，这里不再重复
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PuiChip(text = Formatters.size(info.sizeBytes))
             if (info.isDebuggable) PuiChip(text = tr("可调试", "Debuggable"))
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(if (compact) 4.dp else 8.dp))
         InstallInfoChips(
             info = info,
             showOsdk = Settings.get(LocalContext.current).showOsdk
@@ -526,7 +616,8 @@ private fun InstallingBody(
     controller: InstallController,
     onClose: () -> Unit
 ) {
-    Column(Modifier.fillMaxSize()) {
+    val compact = isShortLandscapeWindow()
+    Column(Modifier.fillMaxSize().then(if (compact) Modifier.statusBarsPadding() else Modifier)) {
         Column(
             Modifier
                 .weight(1f)
@@ -539,10 +630,10 @@ private fun InstallingBody(
                 icon = PuiIcon.Download,
                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
                 container = MaterialTheme.colorScheme.primaryContainer,
-                size = 96.dp,
+                size = if (compact) 64.dp else 96.dp,
                 painter = painterResource(R.drawable.ic_direct_inbox)
             )
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(if (compact) 10.dp else 22.dp))
             Text(
                 tr("正在安装", "Installing"),
                 style = MaterialTheme.typography.headlineSmall,
@@ -554,7 +645,7 @@ private fun InstallingBody(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(if (compact) 14.dp else 26.dp))
             if (state.progress == null) {
                 PuiIndeterminateBar()
             } else {
@@ -566,7 +657,7 @@ private fun InstallingBody(
                     color = MaterialTheme.colorScheme.primary
                 )
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(if (compact) 12.dp else 24.dp))
             Text(
                 tr("请勿退出或锁屏，安装完成会自动跳转", "Don't leave or lock the screen — it continues automatically when done"),
                 style = MaterialTheme.typography.bodySmall,
@@ -586,6 +677,7 @@ private fun DownloadingBody(
     controller: InstallController,
     onClose: () -> Unit
 ) {
+    val compact = isShortLandscapeWindow()
     val scheme = MaterialTheme.colorScheme
     val fraction = if (state.total > 0) {
         (state.received.toFloat() / state.total).coerceIn(0f, 1f)
@@ -615,7 +707,7 @@ private fun DownloadingBody(
         label = "download-pulse-scale"
     )
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().then(if (compact) Modifier.statusBarsPadding() else Modifier)) {
         Column(
             Modifier
                 .weight(1f)
@@ -634,11 +726,11 @@ private fun DownloadingBody(
                     icon = PuiIcon.Download,
                     tint = scheme.onPrimaryContainer,
                     container = scheme.primaryContainer,
-                    size = 96.dp,
+                    size = if (compact) 64.dp else 96.dp,
                     painter = painterResource(R.drawable.ic_document_download)
                 )
             }
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(if (compact) 8.dp else 22.dp))
             Text(
                 tr("正在下载", "Downloading"),
                 style = MaterialTheme.typography.headlineSmall,
@@ -653,7 +745,7 @@ private fun DownloadingBody(
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center
             )
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(if (compact) 12.dp else 26.dp))
             if (state.verifying) {
                 PuiIndeterminateBar()
                 Spacer(Modifier.height(10.dp))
@@ -690,7 +782,7 @@ private fun DownloadingBody(
                     color = scheme.onSurfaceVariant
                 )
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(if (compact) 10.dp else 24.dp))
             Text(
                 tr("下载完成后可以直接安装，不用再回浏览器", "It installs right after the download — no need to go back to the browser"),
                 style = MaterialTheme.typography.bodySmall,
@@ -717,89 +809,45 @@ private fun SuccessBody(
     controller: InstallController,
     onClose: () -> Unit
 ) {
-    Column(Modifier.fillMaxSize()) {
+    val compact = isShortLandscapeWindow()
+    Column(Modifier.fillMaxSize().then(if (compact) Modifier.statusBarsPadding() else Modifier)) {
         // 结果页不保留顶栏：底部已有「完成 / 打开」，再放一个 X + 标题是重复信息
-        Column(
-            Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            StatusGlyph(
-                icon = PuiIcon.Check,
-                tint = MaterialTheme.colorScheme.onPrimary,
-                container = MaterialTheme.colorScheme.primary,
-                size = 96.dp
-            )
-            Spacer(Modifier.height(22.dp))
-            Text(
-                if (state.info.relation == VersionRelation.UPDATE) tr("更新完成", "Updated") else tr("安装完成", "Installed"),
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Spacer(Modifier.height(14.dp))
-
+        if (compact) {
+            // 横屏：成功图标在左，标题 + 应用胶囊 + 删除入口在右，利用横向空间，不再把大圆顶出状态栏
             Row(
                 Modifier
-                    .clip(MaterialTheme.shapes.large)
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 28.dp),
+                horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                AppIconView(state.info.icon, 44.dp, corner = 13.dp)
-                Spacer(Modifier.width(12.dp))
-                // 同浮窗：小胶囊要整块居中，里面的 MarqueeText 不能撑满
-                Column(Modifier.widthIn(max = 260.dp)) {
-                    MarqueeText(
-                        text = state.info.label,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fillWidth = false
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        "${state.info.versionName} (${state.info.versionCode})",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                StatusGlyph(
+                    icon = PuiIcon.Check,
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    container = MaterialTheme.colorScheme.primary,
+                    size = 84.dp
+                )
+                Spacer(Modifier.width(28.dp))
+                SuccessResultDetails(state, controller, landscape = true)
             }
-
-            if (state.deleted) {
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    tr("已删除安装包", "APK deleted"),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
+        } else {
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                StatusGlyph(
+                    icon = PuiIcon.Check,
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    container = MaterialTheme.colorScheme.primary,
+                    size = 96.dp
                 )
-            } else if (state.deleteFailed) {
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    tr(
-                        "需要给安装器「所有文件访问权限」，或用 ROOT 删",
-                        "Grant \"All files access\" to the installer, or use ROOT"
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-            } else if (controller.hasSourceFile()) {
-                Spacer(Modifier.height(8.dp))
-                PuiButton(
-                    text = tr("删除安装包", "Delete APK"),
-                    onClick = { controller.deleteSourceManually() },
-                    style = PuiButtonStyle.Text,
-                    icon = PuiIcon.Trash
-                )
+                Spacer(Modifier.height(22.dp))
+                SuccessResultDetails(state, controller, landscape = false)
             }
         }
         // LSP / Xposed 模块：装完还要去管理器里勾作用域才生效，中间多给一个直达入口
@@ -830,13 +878,94 @@ private fun SuccessBody(
     }
 }
 
+/** 安装完成页的标题、应用胶囊与删除安装包入口；竖屏居中、横屏左对齐放在成功图标右边。 */
+@Composable
+private fun SuccessResultDetails(
+    state: InstallUiState.Success,
+    controller: InstallController,
+    landscape: Boolean
+) {
+    Column(
+        horizontalAlignment = if (landscape) Alignment.Start else Alignment.CenterHorizontally
+    ) {
+        Text(
+            if (state.info.relation == VersionRelation.UPDATE) tr("更新完成", "Updated") else tr("安装完成", "Installed"),
+            style = MaterialTheme.typography.headlineSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(Modifier.height(if (landscape) 8.dp else 14.dp))
+
+        Row(
+            Modifier
+                .clip(MaterialTheme.shapes.large)
+                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AppIconView(state.info.icon, 44.dp, corner = 13.dp)
+            Spacer(Modifier.width(12.dp))
+            // 同浮窗：小胶囊要整块居中，里面的 MarqueeText 不能撑满
+            Column(Modifier.widthIn(max = 260.dp)) {
+                MarqueeText(
+                    text = state.info.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fillWidth = false
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "${state.info.versionName} (${state.info.versionCode})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        if (state.deleted) {
+            Spacer(Modifier.height(if (landscape) 8.dp else 14.dp))
+            Text(
+                tr("已删除安装包", "APK deleted"),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+        } else if (state.deleteFailed) {
+            Spacer(Modifier.height(if (landscape) 8.dp else 14.dp))
+            Text(
+                tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                tr(
+                    "需要给安装器「所有文件访问权限」，或用 ROOT 删",
+                    "Grant \"All files access\" to the installer, or use ROOT"
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        } else if (controller.hasSourceFile()) {
+            Spacer(Modifier.height(if (landscape) 4.dp else 8.dp))
+            PuiButton(
+                text = tr("删除安装包", "Delete APK"),
+                onClick = { controller.deleteSourceManually() },
+                style = PuiButtonStyle.Text,
+                icon = PuiIcon.Trash
+            )
+        }
+    }
+}
+
 @Composable
 private fun FailedBody(
     state: InstallUiState.Failed,
     controller: InstallController,
     onClose: () -> Unit
 ) {
-    Column(Modifier.fillMaxSize()) {
+    val compact = isShortLandscapeWindow()
+    Column(Modifier.fillMaxSize().then(if (compact) Modifier.statusBarsPadding() else Modifier)) {
         Column(
             Modifier
                 .weight(1f)
@@ -849,15 +978,15 @@ private fun FailedBody(
                 icon = PuiIcon.Close,
                 tint = MaterialTheme.colorScheme.onErrorContainer,
                 container = MaterialTheme.colorScheme.errorContainer,
-                size = 96.dp
+                size = if (compact) 64.dp else 96.dp
             )
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(if (compact) 10.dp else 22.dp))
             Text(
                 tr("未能安装", "Install failed"),
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
             Text(
                 state.message,
                 style = MaterialTheme.typography.bodyMedium,
@@ -900,7 +1029,8 @@ private fun SessionConfirmBody(
     controller: InstallController,
     onClose: () -> Unit
 ) {
-    Column(Modifier.fillMaxSize()) {
+    val compact = isShortLandscapeWindow()
+    Column(Modifier.fillMaxSize().then(if (compact) Modifier.statusBarsPadding() else Modifier)) {
         Column(
             Modifier
                 .weight(1f)
@@ -913,10 +1043,10 @@ private fun SessionConfirmBody(
                 icon = PuiIcon.Download,
                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
                 container = MaterialTheme.colorScheme.primaryContainer,
-                size = 96.dp,
+                size = if (compact) 64.dp else 96.dp,
                 painter = painterResource(R.drawable.ic_direct_inbox)
             )
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(if (compact) 10.dp else 22.dp))
             Text(
                 state.label,
                 style = MaterialTheme.typography.headlineSmall,
@@ -929,7 +1059,7 @@ private fun SessionConfirmBody(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(if (compact) 10.dp else 18.dp))
             Text(
                 tr("其他应用请求安装这个包，确认后会交给系统继续安装。", "Another app asked to install this package. Once you confirm, the system takes over."),
                 style = MaterialTheme.typography.bodyMedium,
@@ -960,8 +1090,9 @@ private fun SimpleStateBody(
     actionText: String? = null,
     onAction: (() -> Unit)? = null
 ) {
+    val compact = isShortLandscapeWindow()
     val scheme = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().then(if (compact) Modifier.statusBarsPadding() else Modifier)) {
         Column(
             Modifier
                 .weight(1f)
@@ -974,16 +1105,16 @@ private fun SimpleStateBody(
                 icon = icon,
                 tint = if (tone == Tone.Error) scheme.onErrorContainer else scheme.onPrimaryContainer,
                 container = if (tone == Tone.Error) scheme.errorContainer else scheme.primaryContainer,
-                size = 96.dp,
+                size = if (compact) 64.dp else 96.dp,
                 painter = iconPainter
             )
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(if (compact) 10.dp else 22.dp))
             Text(
                 title,
                 style = MaterialTheme.typography.headlineSmall,
                 color = scheme.onSurface
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(if (compact) 4.dp else 8.dp))
             Text(
                 message,
                 style = MaterialTheme.typography.bodyMedium,

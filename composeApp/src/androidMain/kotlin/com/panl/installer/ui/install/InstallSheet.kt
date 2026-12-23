@@ -357,6 +357,9 @@ fun InstallSheet(controller: InstallController, onClose: () -> Unit) {
                 }
                 val maxContentHeight =
                     if (maxHeight.value.isFinite()) minOf(cap, maxHeight) else cap
+                // 横屏 / 矮窗口：内容区放不下单列就绪页时改成左右两栏，
+                // 让版本、签名和按钮在首屏就能看见，而不是被卡片下沿裁掉。
+                val compactTwoColumn = maxContentHeight < 400.dp && screenW >= 600.dp
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -417,20 +420,31 @@ fun InstallSheet(controller: InstallController, onClose: () -> Unit) {
                 },
                 label = "sheet-state"
             ) { st ->
+                // 紧凑内容有高度上限；普通状态的整页内容比上限高时（手机横屏、
+                // 桌面小窗）让它内部滚动，否则 Column 溢出的下半截会被卡片 clip 掉。
+                // 模块页和批量页各自有专门的伸缩 / 列表滚动布局，保持原样。
+                val scrollable = st !is InstallUiState.ModuleConfirm && st !is InstallUiState.Batch
+                val scroll = rememberScrollState()
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(if (scrollable) Modifier.verticalScroll(scroll) else Modifier)
+                ) {
                 when (st) {
                     is InstallUiState.Ready -> ReadySheet(
                         info = st.info,
                         atBottom = atBottom,
                         onClose = onClose,
                         onInstall = { controller.startInstall() },
-                        onPickSplits = { controller.openSplitPicker() }
+                        onPickSplits = { controller.openSplitPicker() },
+                        twoColumn = compactTwoColumn
                     )
 
                     is InstallUiState.Installing -> InstallingSheet(st, onClose)
 
                     is InstallUiState.Downloading -> DownloadingSheet(st, controller, onClose)
 
-                    is InstallUiState.Success -> SuccessSheet(st, controller, onClose)
+                    is InstallUiState.Success -> SuccessSheet(st, controller, onClose, twoColumn = compactTwoColumn)
 
                     is InstallUiState.Failed -> FailedSheet(st, controller, onClose)
 
@@ -460,6 +474,7 @@ fun InstallSheet(controller: InstallController, onClose: () -> Unit) {
                         onClose = onClose,
                         painter = painterResource(R.drawable.ic_direct_inbox)
                     )
+                }
                 }
             }
             }
@@ -579,8 +594,13 @@ internal fun ReadySheet(
     atBottom: Boolean,
     onClose: () -> Unit,
     onInstall: () -> Unit,
-    onPickSplits: () -> Unit = {}
+    onPickSplits: () -> Unit = {},
+    twoColumn: Boolean = false
 ) {
+    if (twoColumn) {
+        ReadySheetTwoColumn(info, atBottom, onClose, onInstall, onPickSplits)
+        return
+    }
     val scheme = MaterialTheme.colorScheme
     val title = when (info.relation) {
         VersionRelation.UPDATE -> tr("更新应用", "Update app")
@@ -640,102 +660,203 @@ internal fun ReadySheet(
         // 未签名：系统 PMS 一定拒装，提前讲清楚，别等点了安装才报错
         if (info.signers.isEmpty()) {
             Spacer(Modifier.height(8.dp))
-            // 图标放文字上方并整体居中：放在左侧时，文字宽度几乎占满整行，
-            // 会把图标挤到边缘甚至压在一起（3.8.46 的样子）
-            Column(
-                Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                androidx.compose.foundation.Image(
-                    painter = androidx.compose.ui.res.painterResource(R.drawable.ic_info_warning),
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp),
-                    colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(scheme.error)
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    tr("该安装包没有签名；核心破解生效时可直接装，否则会自动补签", "Unsigned — installs directly if core patch is active, otherwise it gets re-signed"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.error,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
+            UnsignedSheetNotice()
         }
-
-        val signer = info.primarySigner
 
         // 签名一致性：只在这个包已经装过的时候才有意义（没装过没有可比对象）。
         // AOSP testkey + 一致 这种情况不再提示（3.8.62 起不再标注 AOSP 密钥），
         // 但「签名不一致」必须留着 —— 那正是装不上的原因。
-        info.signatureMatchesInstalled?.let { same ->
-            if (same && signer?.isAosp == true) return@let
+        if (showSignatureMatch(info)) {
             Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (same) {
-                    androidx.compose.foundation.Image(
-                        painter = androidx.compose.ui.res.painterResource(R.drawable.ic_shield_tick),
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        // 主题里没有「成功」色；一致用固定的绿（明暗主题上都读得出来），
-                        // 不一致用 error —— 别再拿 primary，这个主题的 primary 本身就是洋红，看着像警告
-                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(
-                            androidx.compose.ui.graphics.Color(0xFF2E9E63)
-                        )
-                    )
-                } else {
-                    PuiIconView(
-                        PuiIcon.Warning,
-                        Modifier.size(16.dp),
-                        tint = scheme.error
-                    )
-                }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    if (same) tr("签名一致", "Signature matches")
-                    else tr("签名不一致", "Signature mismatch"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (same) androidx.compose.ui.graphics.Color(0xFF2E9E63) else scheme.error,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
-                )
-            }
+            SignatureMatchRow(info)
         }
 
         Spacer(Modifier.height(18.dp))
-
-        Row(
-            Modifier
-                .fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            PuiButton(
-                text = tr("取消", "Cancel"),
-                onClick = onClose,
-                modifier = Modifier.weight(1f),
-                style = PuiButtonStyle.Ghost
-            )
-            PuiButton(
-                text = when (info.relation) {
-                    VersionRelation.UPDATE -> tr("更新", "Update")
-                    VersionRelation.DOWNGRADE -> tr("降级安装", "Downgrade")
-                    VersionRelation.REINSTALL -> tr("重新安装", "Reinstall")
-                    VersionRelation.NEW -> tr("安装", "Install")
-                },
-                onClick = onInstall,
-                modifier = Modifier.weight(1f),
-                style = if (info.relation == VersionRelation.DOWNGRADE) {
-                    PuiButtonStyle.Danger
-                } else {
-                    PuiButtonStyle.Filled
-                }
-            )
-        }
+        ReadySheetActions(info = info, onClose = onClose, onInstall = onInstall)
 
         if (atBottom) Spacer(Modifier.height(2.dp))
+    }
+}
+
+/**
+ * 横屏 / 矮窗口下的就绪页：左列是应用身份和标签，右列是版本卡、签名提示与操作按钮。
+ * 单列自然高度超过可用的约 300dp，两栏后常见状态能在首屏全部露出；仍然超高时由外层滚动兜底。
+ */
+@Composable
+private fun ReadySheetTwoColumn(
+    info: ApkInfo,
+    atBottom: Boolean,
+    onClose: () -> Unit,
+    onInstall: () -> Unit,
+    onPickSplits: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val settings = Settings.get(LocalContext.current)
+    Row(
+        // 顶部让出 6dp：两栏布局的右列直接顶到版本卡，别让拖拽条贴到卡片描边上
+        Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            Modifier.weight(0.9f),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            AppIconView(info.icon, 54.dp)
+            Spacer(Modifier.height(6.dp))
+            MarqueeText(
+                text = info.label,
+                style = MaterialTheme.typography.headlineSmall,
+                color = scheme.onSurface,
+                alignment = Alignment.Center
+            )
+            Spacer(Modifier.height(2.dp))
+            MarqueeText(
+                text = info.packageName,
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+                alignment = Alignment.Center
+            )
+            if (info.splits.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                SplitSummaryRow(
+                    info = info,
+                    onClick = onPickSplits,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            InstallInfoChips(
+                info = info,
+                showOsdk = settings.showOsdk,
+                showApi = true,
+                twoRows = true,
+                showSource = settings.sourcePresetEnabled
+            )
+        }
+        Column(
+            Modifier.weight(1.1f),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            SheetVersionCard(info)
+            if (info.signers.isEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                UnsignedSheetNotice()
+            }
+            if (showSignatureMatch(info)) {
+                Spacer(Modifier.height(8.dp))
+                SignatureMatchRow(info)
+            }
+            Spacer(Modifier.height(14.dp))
+            ReadySheetActions(info = info, onClose = onClose, onInstall = onInstall)
+            if (atBottom) Spacer(Modifier.height(2.dp))
+        }
+    }
+}
+
+/** AOSP testkey 且签名一致时不展示（3.8.62 起的规则）；其余有比对结果的情况都展示。 */
+private fun showSignatureMatch(info: ApkInfo): Boolean {
+    val same = info.signatureMatchesInstalled ?: return false
+    return !(same && info.primarySigner?.isAosp == true)
+}
+
+@Composable
+private fun UnsignedSheetNotice() {
+    val scheme = MaterialTheme.colorScheme
+    // 图标放文字上方并整体居中：放在左侧时，文字宽度几乎占满整行，
+    // 会把图标挤到边缘甚至压在一起（3.8.46 的样子）
+    Column(
+        Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        androidx.compose.foundation.Image(
+            painter = androidx.compose.ui.res.painterResource(R.drawable.ic_info_warning),
+            contentDescription = null,
+            modifier = Modifier.size(20.dp),
+            colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(scheme.error)
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            tr("该安装包没有签名；核心破解生效时可直接装，否则会自动补签", "Unsigned — installs directly if core patch is active, otherwise it gets re-signed"),
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.error,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+private fun SignatureMatchRow(info: ApkInfo) {
+    val scheme = MaterialTheme.colorScheme
+    val same = info.signatureMatchesInstalled == true
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (same) {
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(R.drawable.ic_shield_tick),
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                // 主题里没有「成功」色；一致用固定的绿（明暗主题上都读得出来），
+                // 不一致用 error —— 别再拿 primary，这个主题的 primary 本身就是洋红，看着像警告
+                colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(
+                    androidx.compose.ui.graphics.Color(0xFF2E9E63)
+                )
+            )
+        } else {
+            PuiIconView(
+                PuiIcon.Warning,
+                Modifier.size(16.dp),
+                tint = scheme.error
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            if (same) tr("签名一致", "Signature matches")
+            else tr("签名不一致", "Signature mismatch"),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (same) androidx.compose.ui.graphics.Color(0xFF2E9E63) else scheme.error,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+        )
+    }
+}
+
+@Composable
+private fun ReadySheetActions(
+    info: ApkInfo,
+    onClose: () -> Unit,
+    onInstall: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        PuiButton(
+            text = tr("取消", "Cancel"),
+            onClick = onClose,
+            modifier = Modifier.weight(1f),
+            style = PuiButtonStyle.Ghost
+        )
+        PuiButton(
+            text = when (info.relation) {
+                VersionRelation.UPDATE -> tr("更新", "Update")
+                VersionRelation.DOWNGRADE -> tr("降级安装", "Downgrade")
+                VersionRelation.REINSTALL -> tr("重新安装", "Reinstall")
+                VersionRelation.NEW -> tr("安装", "Install")
+            },
+            onClick = onInstall,
+            modifier = Modifier.weight(1f),
+            style = if (info.relation == VersionRelation.DOWNGRADE) {
+                PuiButtonStyle.Danger
+            } else {
+                PuiButtonStyle.Filled
+            }
+        )
     }
 }
 
@@ -952,8 +1073,13 @@ private fun DownloadingSheet(
 private fun SuccessSheet(
     state: InstallUiState.Success,
     controller: InstallController,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    twoColumn: Boolean = false
 ) {
+    if (twoColumn) {
+        SuccessSheetTwoColumn(state, controller, onClose)
+        return
+    }
     val scheme = MaterialTheme.colorScheme
     // 高度跟着内容走：不再是 fillMaxSize 撑满整个内容区，
     // 否则卡片比内容高的时候按钮下面会空出一条（用户圈出来的那块）。
@@ -1034,45 +1160,146 @@ private fun SuccessSheet(
         }
 
         Spacer(Modifier.height(16.dp))
-        Row(
-            Modifier
-                .fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+        SuccessSheetActions(state, controller, onClose)
+        Spacer(Modifier.height(2.dp))
+    }
+}
+
+@Composable
+private fun SuccessSheetActions(
+    state: InstallUiState.Success,
+    controller: InstallController,
+    onClose: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        PuiButton(
+            text = tr("完成", "Done"),
+            onClick = onClose,
+            modifier = Modifier.weight(1f),
+            style = PuiButtonStyle.Ghost
+        )
+        // LSP / Xposed 模块：中间给一个直达作用域页的入口
+        if (state.info.isXposedModule) {
+            val context = LocalContext.current
+            val scope = rememberCoroutineScope()
             PuiButton(
-                text = tr("完成", "Done"),
-                onClick = onClose,
-                modifier = Modifier.weight(1f),
+                text = tr("模块作用域", "Module scope"),
+                onClick = {
+                    scope.launch {
+                        if (!Lsposed.openModuleScope(context, state.info.packageName)) {
+                            Toast.makeText(
+                                context,
+                                tr("打不开 LSPosed 管理器，寄生模式需要 ROOT", "Couldn't open LSPosed — root is required when it runs inside shell"),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                },
+                modifier = Modifier.weight(1.3f),
                 style = PuiButtonStyle.Ghost
             )
-            // LSP / Xposed 模块：中间给一个直达作用域页的入口
-            if (state.info.isXposedModule) {
-                val context = LocalContext.current
-                val scope = rememberCoroutineScope()
-                PuiButton(
-                    text = tr("模块作用域", "Module scope"),
-                    onClick = {
-                        scope.launch {
-                            if (!Lsposed.openModuleScope(context, state.info.packageName)) {
-                                Toast.makeText(
-                                    context,
-                                    tr("打不开 LSPosed 管理器，寄生模式需要 ROOT", "Couldn't open LSPosed — root is required when it runs inside shell"),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    },
-                    modifier = Modifier.weight(1.3f),
-                    style = PuiButtonStyle.Ghost
-                )
-            }
-            PuiButton(
-                text = tr("打开", "Open"),
-                onClick = { controller.openApp(); onClose() },
-                modifier = Modifier.weight(1f)
+        }
+        PuiButton(
+            text = tr("打开", "Open"),
+            onClick = { controller.openApp(); onClose() },
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+/** 横屏 / 矮窗口下的浮窗成功页：成功图标在左，应用胶囊、删除入口与操作按钮在右。 */
+@Composable
+private fun SuccessSheetTwoColumn(
+    state: InstallUiState.Success,
+    controller: InstallController,
+    onClose: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            Modifier.weight(0.82f),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            StatusGlyph(
+                icon = PuiIcon.Check,
+                tint = scheme.onPrimary,
+                container = scheme.primary,
+                size = 68.dp
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                if (state.info.relation == VersionRelation.UPDATE) tr("更新完成", "Updated") else tr("安装完成", "Installed"),
+                style = MaterialTheme.typography.headlineSmall,
+                color = scheme.onSurface
             )
         }
-        Spacer(Modifier.height(2.dp))
+        Column(
+            Modifier.weight(1.18f),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                Modifier
+                    .clip(MaterialTheme.shapes.large)
+                    .background(scheme.surfaceContainerHigh)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppIconView(state.info.icon, 40.dp, corner = 12.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.widthIn(max = 240.dp)) {
+                    MarqueeText(
+                        text = state.info.label,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = scheme.onSurface,
+                        fillWidth = false
+                    )
+                    Text(
+                        "${state.info.versionName} (${state.info.versionCode})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (state.deleted || state.deleteFailed) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    if (state.deleted) tr("已删除安装包", "APK deleted") else tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.deleted) scheme.primary else scheme.error
+                )
+                if (state.deleteFailed) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        tr(
+                            "需要给安装器「所有文件访问权限」，或用 ROOT 删",
+                            "Grant \"All files access\" to the installer, or use ROOT"
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else if (controller.hasSourceFile()) {
+                Spacer(Modifier.height(4.dp))
+                PuiButton(
+                    text = tr("删除安装包", "Delete APK"),
+                    onClick = { controller.deleteSourceManually() },
+                    style = PuiButtonStyle.Text,
+                    icon = PuiIcon.Trash
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            SuccessSheetActions(state, controller, onClose)
+            Spacer(Modifier.height(2.dp))
+        }
     }
 }
 
@@ -1753,4 +1980,3 @@ private fun SheetVersionCard(info: ApkInfo) {
         )
     }
 }
-
