@@ -70,10 +70,19 @@ jobs:
           VER=$(grep -oP 'versionName = "\K[^"]+' composeApp/build.gradle.kts)
           CODE=$(grep -oP 'versionCode = \K[0-9]+' composeApp/build.gradle.kts)
           echo "building $VER ($CODE)"
-          mkdir -p out
+          mkdir -p out logs
           for variant in standalone google; do
-            ./gradlew --no-daemon --stacktrace :composeApp:clean > /dev/null
-            ./gradlew --no-daemon --stacktrace :composeApp:assembleRelease -PpuiVariant="$variant"
+            ./gradlew --no-daemon --stacktrace :composeApp:clean > "logs/clean-$variant.log" 2>&1 || true
+            if ! ./gradlew --no-daemon --stacktrace :composeApp:assembleRelease -PpuiVariant="$variant" \
+                 > "logs/build-$variant.log" 2>&1; then
+              echo "== build failed: $variant"
+              grep -E "^e: |^w: .*error|What went wrong|Execution failed|Caused by" "logs/build-$variant.log" | head -30 || true
+              grep -E "^e: " "logs/build-$variant.log" | head -12 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
+              tail -60 "logs/build-$variant.log"
+              exit 1
+            fi
             cp composeApp/build/outputs/apk/release/composeApp-release.apk \
                "out/PUIInstaller-${variant}-${VER}-${CODE}.apk"
           done
