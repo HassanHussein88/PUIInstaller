@@ -66,6 +66,7 @@ jobs:
       - name: Build APKs
         run: |
           set -euo pipefail
+          chmod +x gradlew
           VER=$(grep -oP 'versionName = "\K[^"]+' composeApp/build.gradle.kts)
           CODE=$(grep -oP 'versionCode = \K[0-9]+' composeApp/build.gradle.kts)
           echo "building $VER ($CODE)"
