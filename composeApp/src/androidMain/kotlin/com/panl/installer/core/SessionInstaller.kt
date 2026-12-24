@@ -30,7 +30,8 @@ object SessionInstaller {
             Log.w(TAG, "stagedApks($sessionId): can't list ${dir.absolutePath}")
             return emptyList()
         }
-        val readable = files.filter { it.isFile && it.canRead() }.sortedBy { if (it.name == "base") 0 else 1 }
+        val readable = files.filter { it.isFile && it.canRead() }
+            .sortedBy { if (it.name == "base" || it.name == "base.apk") 0 else 1 }
         Log.i(TAG, "stagedApks($sessionId): all=${files.joinToString { it.name }} readable=${readable.joinToString { it.name }}")
         return readable
     }
@@ -69,14 +70,9 @@ object SessionInstaller {
             Log.w(TAG, "install: no staged apk for session $sessionId")
             return InstallEngine.Outcome(false, null, "staged apk not readable", -1)
         }
-        val paths = apks.joinToString(" ") { "'${it.absolutePath}'" }
-        // -t：允许 testOnly 包；别人创建的会话没带这个标志时靠它兜底
-        val command = if (apks.size == 1) {
-            "pm install -r -d -t $paths"
-        } else {
-            "pm install-multiple -r -d -t $paths"
-        }
-        val (ok, out) = RootShell.run(command)
+        // -t：允许 testOnly 包；别人创建的会话没带这个标志时靠它兜底。
+        // Android 17 的 pm 没有 install-multiple，分片同样走 pm install 的多路径形式。
+        val (ok, out) = InstallEngine.installApksAsRoot(apks)
         val success = ok && out.contains("Success")
         if (success) RootShell.run("pm install-abandon $sessionId")
         Log.i(TAG, "install session=$sessionId splits=${apks.size} ok=$ok success=$success out=${out.take(160)}")

@@ -185,12 +185,33 @@ LibChecker 里点应用图标 → 用本安装器打开 → 直接进「应用�
 - **会话标志**：写 `SessionParams` 时补 `INSTALL_ALLOW_TEST`（安全模式也只对真正的 testOnly 包补）；
 - **签名权限**：清单声明 `android.permission.INSTALL_TEST_ONLY_PACKAGE`（Android 15+ 建会话时
   没有该权限会被 PMS 清掉 `INSTALL_ALLOW_TEST`）；替换系统安装器后沿用原安装器签名即可获得；
-- **兜底**：结果收到 `INSTALL_FAILED_TEST_ONLY` 时用 ROOT 执行 `pm install -r -d -t`（分片走
-  `pm install-multiple`）；外部会话转交安装的 `pm install` 路径也带 `-t`；
+- **兜底**：结果收到 `INSTALL_FAILED_TEST_ONLY` 时用 ROOT 执行 `pm install -r -d -t`（分片把
+  base 与 split 依次作为 `pm install` 的路径参数；设备端没有 `pm install-multiple` 命令）；
+  外部会话转交安装的 `pm install` 路径也带 `-t`；
 - **核心破解**：`corepatch` 新增 `TestOnlyHook`，在本安装器发起的安装请求上补
   `INSTALL_ALLOW_TEST`，核心破解页有「允许安装 testOnly 测试包」总开关可全局放行。
 
 安装页会为 testOnly 包显示「testOnly 测试包」胶囊。
+
+### 9. 页面转场（无缝动画与不支持机型的回退）
+
+- **支持机型的无缝动画**：从首页 / 设置 / 应用列表的卡片进入子页时，`SeamlessNav`
+  把卡片画成 Bitmap，通过厂商 SharedViewKit 的 `ActivityOptions` 做一镜到底；退出时用
+  `overrideViewAnimationTransition` 原路返回。能力检查要求
+  `ViewAnimationManager.isViewAnimationSupported() > 0`，且 ROM 通过 bootstrap
+  ClassLoader 提供真正的 `com.androidex.animation.sharedview.ViewAnimationManager`。
+  kit 自带的同名占位类调用时会抛 `UnsupportedOperationException`，不能拿默认
+  ClassLoader 的 `Class.forName` 当作厂商实现存在的依据。
+- **无 seamless 机型的回退**：普通 `startActivity` 不再用系统默认的整窗交叉淡化（两个
+  页面会重叠约 0.4 秒出现重影）。基础主题 `Theme.PuiInstaller` 使用
+  `Animation.PuiInstaller.Nav`：新页用 `pui_nav_open_enter` 从右侧滑入，旧页用
+  `pui_nav_open_exit` 向左让出 20% 做视差；返回时用对应的 close 动画反向。原本使用
+  `Theme.PuiInstaller.Transparent` 淡入淡出的全屏子页也继承这个回退转场。
+- **不影响专用转场**：安装页 `Theme.PuiInstaller.Sheet`、`Auth` / `Invisible`、未读通知
+  等使用的 `Dialog` 主题保持各自原来的动画（Sheet 底部滑入、Fade / 无动画）。
+- **不影响支持机型的 seamless 分支**：有厂商实现时仍由 SharedViewKit 的
+  `ActivityOptions` / `overrideViewAnimationTransition` 接管，主题的窗口转场只用于
+  `supported == false` 的普通跳转。
 
 ---
 
@@ -248,6 +269,22 @@ ksud module install out/PUIInstaller-3.8.73-magisk.zip
 5. 写 `install.conf`，`post-fs-data.sh` / `service.sh` / `action.sh` /
    `uninstall.sh` 都读它。
 
+> **Android 15+ 特权权限白名单**：PUI 声明了
+> `android.permission.START_ACTIVITIES_FROM_BACKGROUND`（ColorOS 的 ADB 请求在后台
+> 到达时直接弹确认用）。它属于 `signature|privileged` 权限。Android 15+ 在
+> `ro.control_privapp_permissions=enforce` 的 ROM 上会在
+> `PackageManagerService.systemReady` 校验 privapp 白名单；原厂安装器的白名单里没有
+> 这一项时，system_server 会抛出
+> `IllegalStateException: Signature|privileged permissions not in privileged permission allowlist`
+> 并不断崩溃重启，表现就是卡在开机第二屏/开机动画（Nothing OS 17 / A063 实测）。
+>
+> 3.8.90 起模块会按安装器所在分区把附加白名单
+> `privapp-permissions-pui.xml` 放进 `system` / `system_ext` / `product` / `vendor`
+> 的 `/etc/permissions`；Android 会将它和厂商白名单合并，不覆盖原有的
+> `INSTALL_PACKAGES` / `DELETE_PACKAGES` 授权。`/my_product` 这类 bind 分区沿用 ROM
+> 自带白名单（ColorOS 原厂安装器已有对应权限）。如果设备上的模块已经在系统里，
+> 请更新到修复版后**清一次安装器的包解析缓存**再重启，见下面的卡开机急救。
+
 临时 root / late-load 模式只需要 **软重启一次**（`ksud soft-reboot`）让 PMS
 重新扫描，不用硬重启。之后每次开机 late-load 时 `post-fs-data.sh` 会重新挂载并
 清缓存。
@@ -291,7 +328,10 @@ ADB 输入是系统托管的暂存文件，不是用户选择的本地安装包�
 /data/adb/modules/PUIAOSPPackageInstall/
 ├── files/GooglePackageInstaller.apk                  # bind 源（模块里留一份）
 │   └── （AOSP 设备则是 files/PackageInstaller.apk）
+├── privapp-permissions-pui.xml                        # 附加 privapp 白名单模板
 ├── system/system_ext/priv-app/PackageInstaller/…      # mount 模式才有的模块树
+├── system/system_ext/etc/permissions/
+│   └── privapp-permissions-pui.xml                    # 与安装器同分区的白名单
 ├── install.conf
 ├── post-fs-data.sh
 ├── service.sh
@@ -301,6 +341,13 @@ ADB 输入是系统托管的暂存文件，不是用户选择的本地安装包�
 `post-fs-data.sh` 的细节：挂载前先 `umount -l`（旧挂载的源文件被替换后 root 会是
 `/deleted`，直接叠加 bind 会 ENOENT；懒卸载只摘挂载点，正在运行的安装器进程不受影响），
 挂完再清一次解析缓存。
+
+`service.sh` 在 `sys.boot_completed=1` 后清理安装器解析缓存。它不能用
+`cmd package resolve-activity` 判断 PUI 是否生效：Pixel 停在锁屏、用户尚未首次解锁时，
+`InstallActivity`（`directBootAware=false`）对该命令不可见，会误报 `PUI inactive`。
+现在只检查包仍存在（`pm path`）且 `$MODDIR/files/<apk>` 与系统路径下的目标文件逐字节一致，
+再清理缓存；锁屏状态也能在开机完成后完成清理。缓存前缀同时覆盖普通文件名和 Pixel Android
+17 的 APK 目录布局（`GooglePackageInstaller.apk-*`）。
 
 **两个包名共存**
 
@@ -313,6 +360,42 @@ ADB 输入是系统托管的暂存文件，不是用户选择的本地安装包�
 
 管理器里卸载模块并重启：`uninstall.sh` 会 `umount -l` 摘掉挂载、清掉解析缓存、
 删掉 `/data/adb/pui_installer`，系统分区里的原 APK 从头到尾没被改动，重启即恢复原样。
+
+### 卡开机急救（保留数据）
+
+如果刷的是未带白名单的 **3.8.89** 模块，或者模块已经禁用/进入 Magisk Safe mode 后
+依然卡在开机动画，先看 adb 是否还能进（卡开机时常常仍可用）。PMS 的解析缓存
+（如 `/data/system/package_cache/*/PackageInstaller-*`）仍保存 PUI 的版本号和权限声明，
+即使实际 `/system/priv-app/PackageInstaller/PackageInstaller.apk` 已经回到原厂 APK，
+system_server 下一次启动仍会按旧元数据校验白名单并继续崩。**不需要清数据**：
+
+```sh
+# 1) 旧模块先禁用（如果它已经处于 Safe mode/已有 disable 标记，这一步无害）
+adb shell su -c 'touch /data/adb/modules/PUIAOSPPackageInstall/disable'
+
+# 2) 只清安装器的 PMS 解析缓存
+#    同时覆盖普通 APK、Pixel 17 的 APK 目录布局（.apk- 前缀）和真实包名前缀
+adb shell su -c 'rm -f /data/system/package_cache/*/PackageInstaller-* /data/system/package_cache/*/PackageInstaller.apk-* /data/system/package_cache/*/GooglePackageInstaller-* /data/system/package_cache/*/GooglePackageInstaller.apk-* /data/system/package_cache/*/com.android.packageinstaller-* /data/system/package_cache/*/com.google.android.packageinstaller-*'
+
+# 3) 等 zygote/system_server 自己重新启动；不放心就重启一次
+adb reboot
+```
+
+Magisk 31+ 的 `su` 可能只在 `/debug_ramdisk/su`，`adb shell` 的 PATH 里没有；把上面的
+`su -c` 换成 `/debug_ramdisk/su -c` 即可（A063 上急救就是这么做的）。KernelSU 通常
+只有 `/system/bin/su`，或直接 `adb root`/root shell 执行。
+
+Pixel 9 Pro XL（Android 17）的安装器是 APK 目录布局，实际缓存文件名是
+`GooglePackageInstaller.apk-16--682105662`，所以只删 `GooglePackageInstaller-*`
+是删不到的；这也是上面必须包含 `.apk-*` 两组的原因。
+
+设备恢复后，刷入修复版模块，确认 `/system/etc/permissions/privapp-permissions-pui.xml`
+存在，再重启。若 root `su` 不可用，用 recovery 文件管理器做第 1、2 步即可；**不要**
+用 `rm -rf /data/system/package_cache` 或清 data，前者会连带删掉所有应用的解析缓存，
+后者会丢数据，而且都没有必要。
+
+> 正常卸载/修复版成功开机后，`service.sh` 会在 `sys.boot_completed=1` 后自动清掉安装器的
+> 解析缓存，避免下一次禁用模块时还被旧元数据绊住。
 
 > 不提供 `adb install -r` / `pm install` 的覆盖方式：ColorOS 的 Google 安装器是
 > OEM 签名，和我们用的 testkey 不一致，pm 路径必被拒；mount 才是可行的那条路。

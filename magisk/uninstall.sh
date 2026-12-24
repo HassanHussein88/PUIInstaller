@@ -21,7 +21,10 @@ if [ -f "$CONF" ]; then
         umount -l "$target" 2>/dev/null
         cache_name=$(basename "$target")
         cache_base="${cache_name%.apk}"
-        rm -f /data/system/package_cache/*/"$cache_base"-* 2>/dev/null
+        for cache_prefix in "$cache_name" "$cache_base" "$pkg"; do
+            [ -n "$cache_prefix" ] || continue
+            rm -f /data/system/package_cache/*/"$cache_prefix"-* 2>/dev/null
+        done
     done < "$CONF"
 fi
 

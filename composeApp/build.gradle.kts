@@ -29,7 +29,8 @@ kotlin {
             implementation("io.github.libxposed:service:101.0.0")
             implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-            // 一镜到底无缝动画（金标联盟 SharedViewKit）：设备不支持时 API 返回 0，代码自动退回普通跳转
+            // 一镜到底无缝动画（金标联盟 SharedViewKit）：有 ROM 厂商实现时启用；
+            // 不支持时退回普通 startActivity，由 Theme.PuiInstaller.Nav 的横向滑入/视差转场接管
             implementation("gsai.sdk:sharedview-kit:1.0.0.5")
             // 未签名包重签：APK v2/v3 签名直接用 Google 的 apksig（AGP 内部同款，离线可用）
             implementation("com.android.tools.build:apksig:8.1.2")
@@ -63,8 +64,8 @@ android {
         // versionCode 每次迭代 **+10**（3.7.72 起：109000001 → 109000011 → …；更早是 +1000000），
         // 且必须 ≥ 系统预装的版本，否则 PMS 会拒绝覆盖安装
         // （System app cannot be downgraded to older than its preloaded version）。
-        versionCode = 109001171
-        versionName = "3.8.89"
+        versionCode = 109001181
+        versionName = "3.8.90"
     }
 
     compileOptions {

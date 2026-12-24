@@ -135,8 +135,9 @@ resolve_mode() {
 }
 
 # PMS 会把系统 APK 的解析结果缓存在 /data/system/package_cache/<hash>/<前缀>-<flags>-<hash>。
-# 前缀可能是 APK 目录名（PackageInstaller-...），也可能是真实包名
-# （Google 变体是 com.google.android.packageinstaller-...），两种都要清。
+# 前缀可能是 APK 文件名（PackageInstaller-...）、APK 目录布局的目录名
+# （Pixel Android 17 的 Google 包实测是 GooglePackageInstaller.apk-16-...），
+# 也可能是真实包名（com.google.android.packageinstaller-...），都要清。
 # 这个缓存按「APK 路径」命中，不比较文件大小/时间 —— 覆盖了系统 APK 之后不清它，
 # 软重启后 PMS 还是拿旧解析（实测：版本号仍显示厂商的 37，组件也还是原厂的）。
 drop_parse_cache() {
@@ -144,7 +145,7 @@ drop_parse_cache() {
     dpc_pkg="$2"
     dpc_name=$(basename "$dpc_target")
     dpc_base="${dpc_name%.apk}"
-    for dpc_prefix in "$dpc_base" "$dpc_pkg"; do
+    for dpc_prefix in "$dpc_name" "$dpc_base" "$dpc_pkg"; do
         [ -n "$dpc_prefix" ] || continue
         rm -f /data/system/package_cache/*/"$dpc_prefix"-* 2>/dev/null
     done
@@ -200,6 +201,67 @@ install_one() {
 
     echo "$ipkg|$apk|$target|$mode" >> "$CONF"
     found_any=1
+}
+
+# PUI 声明了 START_ACTIVITIES_FROM_BACKGROUND（ColorOS 的 ADB 请求在后台到达时直接弹确认）。
+# Android 15+ 在 ro.control_privapp_permissions=enforce 的 ROM 上会在开机时校验
+# privapp 权限白名单。原厂 PackageInstaller 的白名单（如 AOSP 的
+# privapp-permissions-platform.xml）没有这一项时，system_server 在
+# PackageManagerService.systemReady 抛 IllegalStateException 并每 5 秒崩溃重启，
+# 表现就是永远停在开机动画（Nothing OS 17 / A063 实测）。
+#
+# Android 会合并同一分区 /etc/permissions 下的多份白名单，所以这里在安装器的
+# 同一分区放一份只包含该权限的附加文件；不覆盖厂商白名单文件，原有
+# INSTALL_PACKAGES / DELETE_PACKAGES 等授权不受影响。
+#
+# 标准分区能走模块树；/my_product 这类没有 /system 软链的分区无法为白名单
+# 新建一个 bind 挂载点，跳过并沿用该 ROM 自己的白名单。
+privapp_rel_for_dir() {
+    case "$1" in
+        /system/etc/permissions)
+            if [ -d /system/etc/permissions ]; then echo "system/etc/permissions"; fi ;;
+        /system_ext/etc/permissions)
+            if [ -d /system/system_ext/etc/permissions ]; then echo "system/system_ext/etc/permissions"; fi ;;
+        /product/etc/permissions)
+            if [ -d /system/product/etc/permissions ]; then echo "system/product/etc/permissions"; fi ;;
+        /vendor/etc/permissions)
+            if [ -d /system/vendor/etc/permissions ]; then echo "system/vendor/etc/permissions"; fi ;;
+        /odm/etc/permissions)
+            if [ -d /system/odm/etc/permissions ]; then echo "system/odm/etc/permissions"; fi ;;
+    esac
+}
+
+install_privapp_allowlist() {
+    ipa_template="$MODPATH/privapp-permissions-pui.xml"
+    [ -f "$ipa_template" ] || abort "- Missing privapp allowlist template: $ipa_template"
+    ipa_seen="|"
+    while IFS='|' read -r ipa_pkg ipa_apk ipa_target ipa_mode; do
+        case "$ipa_pkg" in
+            ''|'#'*) continue ;;
+        esac
+        ipa_target_dir=$(dirname "$ipa_target")
+        case "$ipa_target_dir" in
+            /system/priv-app|/system/priv-app/*) ipa_perm_dir=/system/etc/permissions ;;
+            /system_ext/*|/system/system_ext/*)   ipa_perm_dir=/system_ext/etc/permissions ;;
+            /product/*|/system/product/*)         ipa_perm_dir=/product/etc/permissions ;;
+            /vendor/*|/system/vendor/*)           ipa_perm_dir=/vendor/etc/permissions ;;
+            /odm/*)                               ipa_perm_dir=/odm/etc/permissions ;;
+            *) continue ;;
+        esac
+        [ -d "$ipa_perm_dir" ] || continue
+        case "$ipa_seen" in *"|$ipa_perm_dir|"*) continue ;; esac
+        ipa_seen="$ipa_seen$ipa_perm_dir|"
+        ipa_rel=$(privapp_rel_for_dir "$ipa_perm_dir")
+        if [ -z "$ipa_rel" ]; then
+            ui_print "- ! No same-partition privapp overlay for $ipa_perm_dir, skipped"
+            continue
+        fi
+        mkdir -p "$MODPATH/$ipa_rel" || abort "- Can't create $MODPATH/$ipa_rel"
+        cp -f "$ipa_template" "$MODPATH/$ipa_rel/privapp-permissions-pui.xml" ||
+            abort "- Can't write privapp allowlist to $ipa_rel"
+        chmod 644 "$MODPATH/$ipa_rel/privapp-permissions-pui.xml" 2>/dev/null
+        ui_print "- privapp allowlist -> /$ipa_rel/privapp-permissions-pui.xml"
+    done < "$CONF"
 }
 
 # 装完立刻把 APK bind 到原位置（临时 root / late-load 模式：不用等下一次开机）
@@ -315,7 +377,9 @@ run_install() {
         abort "- Can't locate a supported system PackageInstaller (com.android / com.google)"
     fi
 
-    # 先 bind + 清缓存，再收拾文件；最后提示软重启
+    # 先写同分区的 privapp 白名单（否则 Android 15+ 强制校验的 ROM 会卡开机），
+    # 再 bind + 清缓存，最后收拾文件；最后提示软重启
+    install_privapp_allowlist
     apply_binds
     hide_duplicates
     fix_labels

@@ -12,10 +12,17 @@
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:windowActionModeOverlay">true</item>
+        <!-- 不支持 SharedViewKit 无缝动画时，全屏页面使用横向滑入/视差回退转场 -->
+        <item name="android:windowAnimationStyle">@style/Animation.PuiInstaller.Nav</item>
     </style>
 
-    <style name="Theme.PuiInstaller.Transparent" parent="Theme.PuiInstaller">
-        <item name="android:windowAnimationStyle">@style/Animation.PuiInstaller.Fade</item>
+    <style name="Theme.PuiInstaller.Transparent" parent="Theme.PuiInstaller" />
+
+    <style name="Animation.PuiInstaller.Nav" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@anim/pui_nav_open_enter</item>
+        <item name="android:activityOpenExitAnimation">@anim/pui_nav_open_exit</item>
+        <item name="android:activityCloseEnterAnimation">@anim/pui_nav_close_enter</item>
+        <item name="android:activityCloseExitAnimation">@anim/pui_nav_close_exit</item>
     </style>
 
     <style name="Animation.PuiInstaller.Fade" parent="@android:style/Animation.Activity">

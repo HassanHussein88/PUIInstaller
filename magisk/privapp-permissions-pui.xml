@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    PUI Installer replaces the stock PackageInstaller APK. PUI declares
+    START_ACTIVITIES_FROM_BACKGROUND so ColorOS can show the ADB install
+    confirmation immediately while the request arrives in the background.
+
+    Android 15+ with ro.control_privapp_permissions=enforce validates every
+    signature|privileged permission requested by a priv app during boot. Stock
+    AOSP allowlists for PackageInstaller do not include this permission. Without
+    an allowlist entry PackageManagerService.systemReady() throws
+    IllegalStateException and system_server keeps restarting (stuck boot anim).
+
+    This file is installed into the /etc/permissions directory of the *same
+    partition* as the replaced installer. Android merges it with the stock
+    allowlists, so the installer's existing INSTALL_PACKAGES / DELETE_PACKAGES
+    grants are preserved.
+-->
+<permissions>
+    <privapp-permissions package="com.android.packageinstaller">
+        <permission name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
+    </privapp-permissions>
+    <privapp-permissions package="com.google.android.packageinstaller">
+        <permission name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
+    </privapp-permissions>
+</permissions>

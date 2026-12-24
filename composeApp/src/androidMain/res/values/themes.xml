@@ -12,6 +12,8 @@
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:windowActionModeOverlay">true</item>
+        <!-- 不支持 SharedViewKit 无缝动画时，全屏页面使用横向滑入/视差回退转场 -->
+        <item name="android:windowAnimationStyle">@style/Animation.PuiInstaller.Nav</item>
     </style>
 
 
@@ -28,10 +30,9 @@
         <item name="postSplashScreenTheme">@style/Theme.PuiInstaller</item>
     </style>
 
-    <!-- 安装 / 卸载页：进出用淡入淡出，避免从文件管理器跳过来时「横向推入」的割裂感 -->
-    <style name="Theme.PuiInstaller.Transparent" parent="Theme.PuiInstaller">
-        <item name="android:windowAnimationStyle">@style/Animation.PuiInstaller.Fade</item>
-    </style>
+    <!-- 全屏子页面（设置、外观、历史详情、卸载确认等）沿用基础主题的 Nav 转场。
+         保留这个主题名给清单使用；真正的浮窗/弹层用 Sheet / Dialog。 -->
+    <style name="Theme.PuiInstaller.Transparent" parent="Theme.PuiInstaller" />
 
     <!-- 实时通知模式：完全不可见的宿主窗口，连启动预览都不要 -->
     <!-- 生物识别中转：透明窗口 + 系统遮罩，保证窗口「可见」，认证框才挂得住 -->
@@ -74,6 +75,16 @@
         <item name="android:windowAnimationStyle">@style/Animation.PuiInstaller.Sheet</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
+    </style>
+
+    <!-- 非无缝机型的页面转场：新页从右侧滑入，旧页向左让出 20% 做视差；
+         返回时反向。这里不能用整窗 alpha 交叉淡化，否则两个页面会叠出重影。
+         支持无缝动画的机型由 SharedViewKit 的 ActivityOptions 覆盖，不会走到这里。 -->
+    <style name="Animation.PuiInstaller.Nav" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@anim/pui_nav_open_enter</item>
+        <item name="android:activityOpenExitAnimation">@anim/pui_nav_open_exit</item>
+        <item name="android:activityCloseEnterAnimation">@anim/pui_nav_close_enter</item>
+        <item name="android:activityCloseExitAnimation">@anim/pui_nav_close_exit</item>
     </style>
 
     <style name="Animation.PuiInstaller.Sheet" parent="@android:style/Animation.Activity">

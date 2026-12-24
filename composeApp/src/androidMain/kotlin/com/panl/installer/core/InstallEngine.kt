@@ -259,7 +259,7 @@ object InstallEngine {
      * 的替换式 hook 顶掉，这时 `INSTALL_ALLOW_DOWNGRADE` 反而最可靠；
      * testOnly 包没有 `INSTALL_TEST_ONLY_PACKAGE` 权限时也会被系统清掉放行标志，
      * root 的 `pm install -t` 走 shell/root 分支不受该权限检查影响。
-     * 支持分片：有 splits 时走 `pm install-multiple`，base 放最前面。
+     * 支持分片：base 放最前面，和 splits 一起作为 `pm install` 的多个路径参数。
      */
     suspend fun installAsRoot(
         context: Context,
@@ -286,14 +286,8 @@ object InstallEngine {
             Log.w(TAG, "installAsRoot: copy failed ${copyOut.take(120)}")
             return Outcome(false, null, copyOut.ifBlank { "copy failed" }, -1)
         }
-        val paths = payload.joinToString(" ") { tmpDir + "/" + it.first }
         // -t：允许 testOnly 包；同时保留 -d（允许降级）和 -r（覆盖安装）
-        val command = if (payload.size == 1) {
-            "pm install -r -d -t $paths"
-        } else {
-            "pm install-multiple -r -d -t $paths"
-        }
-        val (ok, out) = RootShell.run(command)
+        val (ok, out) = installApksAsRoot(payload.map { File(tmpDir, it.first) })
         RootShell.run("rm -rf $tmpDir")
         val success = ok && out.contains("Success")
         Log.i(TAG, "installAsRoot: ok=$ok success=$success splits=${splits.size} out=${out.take(160)}")
@@ -303,6 +297,25 @@ object InstallEngine {
             message = if (success) "Success" else out.ifBlank { "root install failed" },
             statusCode = if (success) 0 else -1
         )
+    }
+
+    /**
+     * 用 root 的 `pm install` 安装 base + splits。
+     *
+     * `pm install-multiple` 是 adb 客户端命令，设备端的 `pm` 根本不认它
+     * （Android 17 会直接返回 `Unknown command: install-multiple`）。
+     * 设备端正确的分片写法是把 base 和分片依次作为 `pm install` 的路径参数。
+     * 少数旧环境仍只支持旧命令时再回退试一次；两者都失败时保留有意义的真实错误。
+     */
+    internal suspend fun installApksAsRoot(apks: List<File>): Pair<Boolean, String> {
+        if (apks.isEmpty()) return false to "no APK to install"
+        val paths = apks.joinToString(" ") { shQuote(it.absolutePath) }
+        val modern = RootShell.run("pm install -r -d -t $paths")
+        if (apks.size == 1 || (modern.first && modern.second.contains("Success"))) return modern
+        val legacy = RootShell.run("pm install-multiple -r -d -t $paths")
+        if (legacy.first && legacy.second.contains("Success")) return legacy
+        // Android 17 的 pm install-multiple 只会回 Unknown command，别用这行覆盖真正失败原因。
+        return if (legacy.second.contains("Unknown command", ignoreCase = true)) modern else legacy
     }
 
     /**

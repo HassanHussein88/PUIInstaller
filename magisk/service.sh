@@ -21,10 +21,12 @@ prepare_stock_rescan() {
             com.android.packageinstaller|com.google.android.packageinstaller) ;;
             *) continue ;;
         esac
-        component="$pkg/com.panl.installer.ui.InstallActivity"
-        if ! cmd package resolve-activity --brief --user 0 -n "$component" 2>/dev/null |
-                grep -Fqx "$component"; then
-            echo "$pkg: skip cache cleanup (PUI inactive)"
+        # 不能用 resolve-activity 判定 PUI 是否生效：首次解锁前
+        # InstallActivity（directBootAware=false）对该命令不可见，会误报 PUI inactive
+        # （Pixel 9 Pro XL 开机停在锁屏时实测）。只要包还在，且系统路径上的 APK
+        # 与模块文件逐字节一致，就已确认 PUI 的安装器已挂载，可以安全清解析缓存。
+        if ! pm path "$pkg" >/dev/null 2>&1; then
+            echo "$pkg: skip cache cleanup (package missing)"
             continue
         fi
         if ! cmp -s "$MODDIR/files/$apk" "$target"; then
@@ -32,17 +34,25 @@ prepare_stock_rescan() {
             continue
         fi
 
-        # PMS 扫描的是安装器目录，缓存前缀可能是目录名，也可能是真实包名：
+        # PMS 扫描的是安装器目录，缓存前缀可能是安装器目录/APK 文件名，也可能是真实包名：
         #   PackageInstaller-16-...
+        #   GooglePackageInstaller.apk-16-...   （Pixel Android 17 的 APK 目录布局：
+        #                                        target 是 .../GooglePackageInstaller.apk/GooglePackageInstaller.apk）
         #   com.google.android.packageinstaller-<token>-0-...
         parent=${target%/*}
         base=${parent##*/}
         case "$base" in
-            OppoPackageInstaller|PackageInstaller|GooglePackageInstaller) ;;
+            OppoPackageInstaller|PackageInstaller|GooglePackageInstaller)
+                base_apk="$base.apk"
+                ;;
+            OppoPackageInstaller.apk|PackageInstaller.apk|GooglePackageInstaller.apk)
+                base_apk="$base"
+                base="${base%.apk}"
+                ;;
             *) echo "$pkg: skip cache cleanup (unknown directory)"; continue ;;
         esac
         cleared=0
-        for prefix in "$base" "$pkg"; do
+        for prefix in "$base" "$base_apk" "$pkg"; do
             [ -n "$prefix" ] || continue
             for entry in /data/system/package_cache/*/"$prefix"-*; do
                 [ -f "$entry" ] && [ ! -L "$entry" ] || continue

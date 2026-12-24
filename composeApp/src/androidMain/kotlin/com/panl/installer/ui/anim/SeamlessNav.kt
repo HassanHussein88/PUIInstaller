@@ -18,7 +18,9 @@ import com.itgsa.animation.sharedview.ViewAnimationType
  * 为什么要包一层：
  *  1. 能力判断只做一次 —— [ViewAnimationManager.isViewAnimationSupported] 返回 0 时
  *     说明这台机器（非 ColorOS / 老系统）没声明支持，必须老实退回普通跳转，
- *     否则动画库内部降级路径不可控；
+ *     否则动画库内部降级路径不可控。普通跳转的进/退页动画由
+ *     `Theme.PuiInstaller` 的 `Animation.PuiInstaller.Nav` 接管（横向滑入 + 视差），
+ *     不再使用系统默认的整窗交叉淡化；
  *  2. Compose 里没有「源 View」，只能把卡片当场渲染成 Bitmap 交给 Bitmap 源接口；
  *  3. 返回动画要在 `finish()` **之前**调 override，且漏掉会表现为「返回动画一帧消失」，
  *     统一收口到 [back] 里避免各页面写法不一致。
@@ -34,13 +36,15 @@ object SeamlessNav {
         val version = runCatching { ViewAnimationManager.isViewAnimationSupported() }
             .onFailure { Log.w(TAG, "probe failed", it) }
             .getOrDefault(0)
-        // kit 内部靠厂商实现（com.androidex.*）落地，缺了它 protocol 照样返回 100 但什么都不会动
+        // kit 自己打包了同名的 com.androidex.* 占位类（调用会抛 UnsupportedOperationException），
+        // 用默认 ClassLoader 的 Class.forName 永远找得到它，不能证明 ROM 有真正的厂商实现。
+        // 和 kit 内部一样用 bootstrap ClassLoader 查：真正由 ROM 提供时才会返回非 null。
         val vendor = runCatching {
-            Class.forName("com.androidex.animation.sharedview.ViewAnimationManager")
+            Class.forName("com.androidex.animation.sharedview.ViewAnimationManager", false, null)
             true
         }.getOrDefault(false)
         Log.i(TAG, "isViewAnimationSupported=$version vendorImpl=$vendor")
-        version > 0
+        version > 0 && vendor
     }
 
     /**
@@ -73,6 +77,8 @@ object SeamlessNav {
         radiusPx: Float,
         color: Int = 0
     ) {
+        // 不支持无缝动画时走普通 startActivity，由主题的 Nav 窗口转场负责回退动画；
+        // 不要在代码里另做整窗淡入淡出，否则会和默认窗口动画叠成重影。
         if (!supported || thumb == null || bounds == null) {
             context.startActivity(intent)
             return
