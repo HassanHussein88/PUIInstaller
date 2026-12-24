@@ -27,14 +27,23 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK components
+      # 直接用 runner 自带的 Android SDK（ubuntu-latest 预装 cmdline-tools），
+      # 少依赖一个第三方 action。
+      - name: Install Android SDK components
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager --install "platforms;android-37" "build-tools;36.0.0" || true
-          sdkmanager --list_installed | head -40
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SM" ]; then SM="$(command -v sdkmanager || true)"; fi
+          echo "sdkmanager: $SM"
+          if [ -n "$SM" ]; then
+            yes | "$SM" --licenses > /dev/null 2>&1 || true
+            "$SM" --install "platforms;android-37" "build-tools;36.0.0" || true
+            "$SM" --list_installed | head -30 || true
+          fi
+          ls "$SDK" || true
 
       - name: Generate signing key
         run: |
@@ -70,7 +79,8 @@ jobs:
           ls -l out
           for f in out/*.apk; do
             echo "== $f"
-            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$f" | head -5 || true
+            AS=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)
+            if [ -n "$AS" ]; then "$AS" verify --print-certs "$f" | head -5 || true; fi
           done
 
       - name: Upload artifacts
