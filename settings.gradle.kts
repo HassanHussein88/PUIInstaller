@@ -12,12 +12,8 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        // 金标联盟「一镜到底」SharedViewKit：只有 gsai.sdk 这一组走它（内测仓库还是 HTTP）
-        maven {
-            url = uri("http://nexus.itgsa.com:5566/repository/sharedViewKit/")
-            isAllowInsecureProtocol = true
-            content { includeGroup("gsai.sdk") }
-        }
+        // 本 fork 去掉了 gsai.sdk（SharedViewKit，ITGSA 内网 Maven + 专有许可），
+        // 所以这里也不再登记那个 HTTP 仓库，CI 上不会去连一个连不上的地址。
         maven("https://maven.aliyun.com/repository/google")
         maven("https://maven.aliyun.com/repository/public")
         google()

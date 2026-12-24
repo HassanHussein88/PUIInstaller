@@ -48,7 +48,17 @@ while IFS='|' read -r pkg apk target mode; do
 
     # bind 模式每次都重挂：源文件可能已经换成新版本，旧的挂载要拆掉；
     # mount 模式只在模块树没盖住时兜底。
-    if [ "$mode" = "bind" ] || { [ -n "$a" ] && [ "$a" != "$b" ]; }; then
+    if [ "$mode" = "nomount" ]; then
+        # NoMount：单文件 VFS 重定向，不产生挂载（NoMount 的规则只在 RAM 里，重启后由这里补回）
+        chcon u:object_r:system_file:s0 "$SRC" 2>/dev/null
+        if command -v nm >/dev/null 2>&1 && nm rule add "$target" "$SRC" >/dev/null 2>&1; then
+            echo "$pkg: nomount redirect ok -> $target" >> "$LOG"
+        elif mount --bind "$SRC" "$target" 2>/dev/null; then
+            echo "$pkg: nomount failed, bind ok -> $target" >> "$LOG"
+        else
+            echo "$pkg: nomount and bind FAILED -> $target" >> "$LOG"
+        fi
+    elif [ "$mode" = "bind" ] || { [ -n "$a" ] && [ "$a" != "$b" ]; }; then
         chcon u:object_r:system_file:s0 "$SRC" 2>/dev/null
         # 懒卸载：旧挂载的源文件被替换后 root 是 “/deleted”，
         # 直接叠加 bind 会 ENOENT；umount -l 只摘挂载点，不影响已打开它的进程。

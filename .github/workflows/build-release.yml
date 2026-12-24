@@ -1,0 +1,97 @@
+name: build-release
+
+# 构建两个变体并发布：
+#   standalone → com.panl.pui（普通应用包名，靠 root pm install 装东西，和系统安装器共存）
+#   google     → com.google.android.packageinstaller（模块接管系统安装器时用）
+#
+# 签名证书在 CI 里现生成，不依赖仓库里的任何密钥文件。
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK components
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-37" "build-tools;36.0.0" || true
+          sdkmanager --list_installed | head -40
+
+      - name: Generate signing key
+        run: |
+          set -euo pipefail
+          KEYSTORE="$RUNNER_TEMP/pui-release.jks"
+          PASS="$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -alias pui \
+            -keyalg RSA -keysize 4096 -validity 10000 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=PUI Installer fork, O=PUI, C=EG"
+          {
+            echo "PUI_KEYSTORE=$KEYSTORE"
+            echo "PUI_KEYSTORE_PASSWORD=$PASS"
+            echo "PUI_KEY_ALIAS=pui"
+            echo "PUI_KEY_PASSWORD=$PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Build APKs
+        run: |
+          set -euo pipefail
+          VER=$(grep -oP 'versionName = "\K[^"]+' composeApp/build.gradle.kts)
+          CODE=$(grep -oP 'versionCode = \K[0-9]+' composeApp/build.gradle.kts)
+          echo "building $VER ($CODE)"
+          mkdir -p out
+          for variant in standalone google; do
+            ./gradlew --no-daemon --stacktrace :composeApp:clean > /dev/null
+            ./gradlew --no-daemon --stacktrace :composeApp:assembleRelease -PpuiVariant="$variant"
+            cp composeApp/build/outputs/apk/release/composeApp-release.apk \
+               "out/PUIInstaller-${variant}-${VER}-${CODE}.apk"
+          done
+          ls -l out
+          for f in out/*.apk; do
+            echo "== $f"
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$f" | head -5 || true
+          done
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pui-apks
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER=$(grep -oP 'versionName = "\K[^"]+' composeApp/build.gradle.kts)
+          TAG="v${VER}-fork.1"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" out/*.apk --clobber
+          else
+            gh release create "$TAG" out/*.apk \
+              --title "PUI Installer ${VER} (fork: root install, no confirm loop)" \
+              --notes-file RELEASE_NOTES.md
+          fi
+          gh release view "$TAG" --json url,assets --jq '{url: .url, assets: [.assets[] | {name: .name, size: .size}]}'

@@ -1303,28 +1303,46 @@ class InstallController(
      *
      * @return false 表示这个会话不归我们管（别的应用建的），要走暂存目录那条路。
      */
-    private fun commitOwnSession(confirm: InstallUiState.SessionConfirm): Boolean = runCatching {
-        val installer = activity.packageManager.packageInstaller
-        val session = installer.openSession(confirm.sessionId)
-        val intent = Intent(activity, com.panl.installer.core.InstallResultReceiver::class.java)
-            .putExtra(InstallEngine.EXTRA_SESSION_ID, confirm.sessionId)
-            .putExtra(InstallEngine.EXTRA_PACKAGE_NAME, confirm.packageName)
-        val pending = android.app.PendingIntent.getBroadcast(
-            activity,
-            confirm.sessionId,
-            intent,
-            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
-        )
-        session.commit(pending.intentSender)
-        session.close()
-        true
-    }.getOrElse {
-        Log.i(TAG, "commitOwnSession(${confirm.sessionId}) failed: ${it.javaClass.simpleName} ${it.message}")
-        InstallerLog.record(
-            activity, "SESSION",
-            "接管会话 ${confirm.sessionId} 失败（多半是别的应用创建的）: ${it.message}", it
-        )
-        false
+    private fun commitOwnSession(confirm: InstallUiState.SessionConfirm): Boolean {
+        // 没有 INSTALL_PACKAGES 时，同一个会话第二次 commit 只会再产生一次
+        // STATUS_PENDING_USER_ACTION（系统的确认意图又解析回我们自己的确认页），
+        // 表现就是「一直卡在正在安装」。已经提交过的会话不再重复提交，
+        // 直接走调用方下面的 root 兜底路径（SessionInstaller.install）。
+        if (!com.panl.installer.core.PackageUtils.hasInstallPermission(activity) &&
+            com.panl.installer.core.InstallConfirmGuard.wasCommitted(confirm.sessionId)
+        ) {
+            Log.i(TAG, "commitOwnSession(${confirm.sessionId}) skipped: already committed, unprivileged")
+            InstallerLog.record(
+                activity, "SESSION",
+                "会话 ${confirm.sessionId} 已提交过，且当前没有 INSTALL_PACKAGES，不再重复提交"
+            )
+            return false
+        }
+
+        return runCatching {
+            val installer = activity.packageManager.packageInstaller
+            val session = installer.openSession(confirm.sessionId)
+            val intent = Intent(activity, com.panl.installer.core.InstallResultReceiver::class.java)
+                .putExtra(InstallEngine.EXTRA_SESSION_ID, confirm.sessionId)
+                .putExtra(InstallEngine.EXTRA_PACKAGE_NAME, confirm.packageName)
+            val pending = android.app.PendingIntent.getBroadcast(
+                activity,
+                confirm.sessionId,
+                intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
+            )
+            session.commit(pending.intentSender)
+            session.close()
+            com.panl.installer.core.InstallConfirmGuard.markCommitted(confirm.sessionId)
+            true
+        }.getOrElse {
+            Log.i(TAG, "commitOwnSession(${confirm.sessionId}) failed: ${it.javaClass.simpleName} ${it.message}")
+            InstallerLog.record(
+                activity, "SESSION",
+                "接管会话 ${confirm.sessionId} 失败（多半是别的应用创建的）: ${it.message}", it
+            )
+            false
+        }
     }
 
     /** 装完之后拿不到 APK 时，用系统里已安装的信息拼一个结果页要用的 [ApkInfo]。 */

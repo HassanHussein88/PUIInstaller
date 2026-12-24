@@ -405,11 +405,17 @@
         </activity>
 
         <!-- 卸载 / 应用信息页：DELETE、UNINSTALL_PACKAGE、SHOW_APP_INFO -->
+        <!-- 卸载 / 应用信息页。
+             注意：这里刻意用普通主题、不加 launchMode —— 和能正常启动的 InstallActivity /
+             MainActivity 保持完全一样的声明形态。API 37 上这个页面之前会在
+             ActivityThread.performLaunchActivity 里抛
+             `Resources.addLoaders(...) on a null object reference`（framework 在 onCreate
+             之前就没建出 Resources，应用层 catch 不到），半透明窗口 + singleTop 是这个
+             Activity 唯一和别的页面不同的两处，去掉它们把触发面收窄。 -->
         <activity
             android:name=".ui.UninstallActivity"
             android:exported="true"
-            android:launchMode="singleTop"
-            android:theme="@style/Theme.PuiInstaller.Transparent">
+            android:theme="@style/Theme.PuiInstaller">
 
             <intent-filter>
                 <action android:name="android.intent.action.DELETE" />

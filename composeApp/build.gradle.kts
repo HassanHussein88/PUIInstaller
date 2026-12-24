@@ -29,11 +29,12 @@ kotlin {
             implementation("io.github.libxposed:service:101.0.0")
             implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-            // 一镜到底无缝动画（金标联盟 SharedViewKit）：有 ROM 厂商实现时启用；
-            // 不支持时退回普通 startActivity，由 Theme.PuiInstaller.Nav 的横向滑入/视差转场接管
-            implementation("gsai.sdk:sharedview-kit:1.0.0.5")
             // 未签名包重签：APK v2/v3 签名直接用 Google 的 apksig（AGP 内部同款，离线可用）
             implementation("com.android.tools.build:apksig:8.1.2")
+            // 说明：上游这里还有一条 gsai.sdk:sharedview-kit（金标联盟「一镜到底」）。
+            // 它只存在于 ITGSA 的内网 Maven（http://nexus.itgsa.com:5566），
+            // GitHub Actions 的构建机拉不到，AAR 本身也不允许再分发，
+            // 所以本 fork 去掉了这条依赖；ui/anim/SeamlessNav.kt 里换成了普通跳转。
         }
     }
 }
@@ -42,18 +43,34 @@ android {
     namespace = "com.panl.installer"
     compileSdk = 37
 
+    // CI 上生成的签名证书（GitHub Actions 的 build.yml 会写这几个环境变量）。
+    // 没有就用 debug 签名，本地构建照旧能跑。
+    signingConfigs {
+        val ciKeystore = System.getenv("PUI_KEYSTORE")
+        if (ciKeystore != null) {
+            create("ci") {
+                storeFile = file(ciKeystore)
+                storePassword = System.getenv("PUI_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("PUI_KEY_ALIAS") ?: "pui"
+                keyPassword = System.getenv("PUI_KEY_PASSWORD")
+            }
+        }
+    }
+
     defaultConfig {
-        // 必须与系统安装器一致：这是接管系统安装器的前提。
+        // 三个包名，同一份代码：
         //
-        // 同一份代码出两个包名、互不影响：
-        //   默认                 → com.android.packageinstaller（AOSP / 大多数 ROM）
-        //   -PpuiVariant=google  → com.google.android.packageinstaller（Pixel / ColorOS 等
-        //                          带「Google 安装器」的 ROM，ColorOS 17 上路径是
-        //                          /my_product/non_overlay/priv-app/GooglePackageInstaller）
-        // 用属性而不是 product flavor：AGP 9 + KMP 下 flavor 会改变整个构建图，
-        // 而这里只差一个 applicationId，属性足够，且默认行为与以前完全一致。
+        //   aosp（默认）   com.android.packageinstaller        AOSP / 大多数 ROM 的系统安装器
+        //   google         com.google.android.packageinstaller Pixel / ColorOS 等带「Google 安装器」的 ROM
+        //   standalone     com.panl.pui                         普通应用包名，和系统安装器共存
+        //
+        // 前两个是「模块接管系统安装器」用的（包名必须和系统那份一致）；
+        // standalone 是本 fork 的默认交付形态：靠 root `pm install` 装东西，
+        // 不占系统安装器的包名，所以能和出厂安装器、以及已经装着的 PUI 同时存在，
+        // 也不会再出现「系统确认意图指回自己」的死循环。
         applicationId = when (providers.gradleProperty("puiVariant").getOrElse("aosp").lowercase()) {
             "google" -> "com.google.android.packageinstaller"
+            "standalone" -> "com.panl.pui"
             else -> "com.android.packageinstaller"
         }
         minSdk = 34
@@ -64,8 +81,8 @@ android {
         // versionCode 每次迭代 **+10**（3.7.72 起：109000001 → 109000011 → …；更早是 +1000000），
         // 且必须 ≥ 系统预装的版本，否则 PMS 会拒绝覆盖安装
         // （System app cannot be downgraded to older than its preloaded version）。
-        versionCode = 109001181
-        versionName = "3.8.90"
+        versionCode = 109001191
+        versionName = "3.8.91"
     }
 
     compileOptions {
@@ -83,8 +100,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 构建产物随后用 AOSP testkey 重新签名（见 tools/sign.sh）
-            signingConfig = signingConfigs.getByName("debug")
+            // CI 里有 PUI_KEYSTORE 就用它，没有就退回 debug 签名
+            signingConfig = if (System.getenv("PUI_KEYSTORE") != null) {
+                signingConfigs.getByName("ci")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

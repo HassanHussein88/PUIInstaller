@@ -28,6 +28,8 @@ STORE="/data/adb/pui_installer"
 CONF="$MODPATH/install.conf"
 
 found_any=0
+# 1 = 检测到 NoMount 元模块：改用内核 VFS 重定向（nm rule add），不做任何挂载。
+NOMOUNT=0
 
 # APK 文件在模块 zip 里的名字（build-module.py 里对应写入）
 apk_for() {
@@ -35,6 +37,21 @@ apk_for() {
         "$PKG_GOOGLE") echo "GooglePackageInstaller.apk" ;;
         *)             echo "PackageInstaller.apk" ;;
     esac
+}
+
+# ---- 元模块检测：NoMount ----
+# NoMount 用内核 VFS 重定向注入模块文件，不产生任何挂载（Play Integrity 看不到）。
+# 两件事必须让路：
+#   1. 不要 mount --bind —— 那是真实挂载，会出现在 /proc/mounts 里，正是 NoMount 要藏的；
+#   2. 不要把整个 priv-app 目录塞进模块树 —— NoMount 2.4.0 上整目录注入会让 PMS
+#      一个安装器都扫不到（`There must be exactly one installer; found []`，卡开机）。
+# 所以装了 NoMount 就只做「单文件重定向」，和分区是不是 EROFS / dm-verity 无关：
+# 分区一个字节都不写。
+detect_nomount() {
+    if command -v nm >/dev/null 2>&1 && nm version >/dev/null 2>&1; then
+        NOMOUNT=1
+        ui_print "- NoMount detected: VFS redirect (nm rule add), no mounts"
+    fi
 }
 
 # ---- 基础检查 ----
@@ -174,6 +191,12 @@ install_one() {
     # rel 只表示父目录；下面写入模块树时才拼接一次 APK 文件名。
     resolve_mode "$target_dir"
 
+    # NoMount 在的时候只做单文件重定向，不进模块树（见 detect_nomount 的注释）
+    if [ "$NOMOUNT" = "1" ]; then
+        mode="nomount"
+        ui_print "- $ipkg -> $target (NoMount VFS redirect)"
+    fi
+
     if [ "$mode" = "mount" ]; then
         ui_print "- $ipkg -> /$rel/$target_name (module overlay)"
         mkdir -p "$MODPATH/$rel" || abort "- Can't create $MODPATH/$rel"
@@ -281,7 +304,17 @@ apply_binds() {
         # 已经持有的旧 inode 不受影响，随后的 bind 就能干净地接上。
         umount -l "$target" 2>/dev/null
 
-        if mount --bind "$SRC" "$target" 2>/dev/null; then
+        if [ "$mode" = "nomount" ]; then
+            # NoMount 的重定向：只把这一个 APK 文件指过去，不产生挂载
+            if command -v nm >/dev/null 2>&1 && nm rule add "$target" "$SRC" >/dev/null 2>&1; then
+                ui_print "- Redirected (NoMount): $target"
+            elif mount --bind "$SRC" "$target" 2>/dev/null; then
+                # NoMount 在但 nm 失败（LKM 没加载）：退回 bind，至少能用
+                ui_print "- ! nm rule failed, bind mount instead: $target"
+            else
+                ui_print "- ! Redirect and bind both failed: $target"
+            fi
+        elif mount --bind "$SRC" "$target" 2>/dev/null; then
             ui_print "- Mounted: $target"
         else
             ui_print "- ! Mount failed: $target"
@@ -309,6 +342,23 @@ is_target_dir() {
 # （3.7.41 实测踩过）。把非目标的那些目录盖成空目录 + REPLACE。
 # 注意：只对模块树能覆盖的标准分区做得到；/my_product 这种靠 bind 的目录没法 REPLACE。
 hide_duplicates() {
+    # NoMount 下没有模块树可用，重复的安装器目录用 whiteout 规则藏掉
+    if [ "$NOMOUNT" = "1" ]; then
+        for base in /system_ext/priv-app /system/priv-app /product/priv-app \
+                    /system/product/priv-app /vendor/priv-app /system/vendor/priv-app; do
+            for name in PackageInstaller OppoPackageInstaller GooglePackageInstaller; do
+                d="$base/$name"
+                [ -d "$d" ] || continue
+                is_target_dir "$d" && continue
+                if command -v nm >/dev/null 2>&1 && nm rule add --whiteout "$d" >/dev/null 2>&1; then
+                    ui_print "- Hidden duplicate installer (NoMount whiteout): $d"
+                else
+                    ui_print "- ! Can't hide duplicate installer: $d"
+                fi
+            done
+        done
+        return 0
+    fi
     for base in /system_ext/priv-app /system/priv-app /product/priv-app \
                 /system/product/priv-app /vendor/priv-app /system/vendor/priv-app; do
         for name in PackageInstaller OppoPackageInstaller GooglePackageInstaller; do
@@ -367,6 +417,7 @@ clean_files() {
 run_install() {
     command -v mods_center >/dev/null 2>&1 && mods_center
     check_support
+    detect_nomount
     mkdir -p "$STORE" || abort "- Can't create $STORE"
     : > "$CONF"
 

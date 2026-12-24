@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import com.panl.installer.i18n.tr
 
 /**
  * 安装 / 卸载的执行层。
@@ -40,6 +41,23 @@ object InstallEngine {
      * 以前写死 shell，设置里把来源改成只剩 com.android.vending 也没用 ——
      * 应用详情页的「安装途径」永远还是 com.android.shell。
      */
+    /**
+     * 会话里登记的「安装途径」。
+     *
+     * 没有 INSTALL_PACKAGES 时，把别的包名（com.android.vending / com.android.shell）
+     * 写进会话会被 PMS 直接拒绝：`Package com.android.vending does not belong to <uid>`
+     * —— 整个 createSession 抛异常，APK 还没开始读就失败了（ColorOS 17 实测）。
+     * 所以没有系统安装权限时干脆不登记来源，让会话的 installerPackageName 留空。
+     */
+    private fun applyInstallerPackage(
+        context: Context,
+        params: PackageInstaller.SessionParams,
+        installerPkg: String
+    ) {
+        if (!PackageUtils.hasInstallPermission(context)) return
+        runCatching { params.setInstallerPackageName(installerPkg) }
+    }
+
     private fun resolveInstallerPackage(context: Context): String {
         val preferred = runCatching { Settings.get(context).preferredInstallerPackage }
             .getOrNull()
@@ -52,6 +70,65 @@ object InstallEngine {
             true
         }.getOrDefault(false)
         return if (installed) preferred else INSTALLER_PACKAGE
+    }
+
+    /** 伪会话 id：这次安装是 root 直接装的，没有真正的 PackageInstaller 会话。 */
+    const val ROOT_SESSION_ID = 0
+
+    /** root 直接安装的结果。 */
+    private sealed interface RootInstallResult {
+        /** 装好了（[Bus.outcome] 已经写好）。 */
+        data object Ok : RootInstallResult
+        /** 没有 root / su 被拒：退回会话流程。 */
+        data object NotRooted : RootInstallResult
+        /** 有 root，但 pm 明确报错：把错误给用户，不要再走会话流程。 */
+        data class Failed(val message: String) : RootInstallResult
+    }
+
+    /**
+     * 有 root 就 `pm install`：不建会话、不弹系统确认、不需要系统安装器身份。
+     *
+     * 这是本 fork 的主路径 —— 他的机器上 PUI 已经在 KernelSU/BreKSU 的授权列表里，
+     * 走这条路就不需要模块、不需要 INSTALL_PACKAGES，也不会再撞上「系统确认意图
+     * 指回自己」的死循环。
+     */
+    private suspend fun installWithRoot(
+        apk: File,
+        splits: List<File>,
+        allowDowngrade: Boolean,
+        testOnly: Boolean,
+        onProgress: (Float) -> Unit
+    ): RootInstallResult {
+        val files = buildList {
+            add(apk)
+            splits.forEach { add(it) }
+        }
+        onProgress(0.05f)
+        val (ok, out) = installApksAsRoot(
+            files,
+            allowDowngrade = allowDowngrade,
+            allowTest = testOnly,
+            timeoutSec = 300
+        )
+        onProgress(1f)
+        if (ok && out.contains("Success")) {
+            Log.i(TAG, "root install ok: ${apk.name} splits=${splits.size}")
+            return RootInstallResult.Ok
+        }
+        Log.w(TAG, "root install failed: ok=$ok out=${out.take(240)}")
+        // su 本身没通（没授权 root、没有 su、命令不认识）才退回会话流程；
+        // 明确的安装失败（INSTALL_FAILED_*）退回去也没用，直接把原因给用户。
+        if (looksLikeNoRoot(out)) return RootInstallResult.NotRooted
+        return RootInstallResult.Failed(out.ifBlank { tr("root 安装失败", "Root install failed") })
+    }
+
+    private fun looksLikeNoRoot(out: String): Boolean {
+        val o = out.lowercase()
+        return o.isBlank() ||
+            o.contains("permission denied") ||
+            o.contains("not found") ||
+            o.contains("su:") ||
+            o.contains("unknown command")
     }
 
     /** 一次安装的结果，接收器写入、界面读取。 */
@@ -96,6 +173,33 @@ object InstallEngine {
             Log.i(TAG, "testOnly apk: $packageName, INSTALL_TEST_ONLY_PACKAGE=" +
                 VerificationBypass.hasTestOnlyPermission(context))
         }
+        // ── 主路径：有 root 就直接 pm install，一个 PackageInstaller 会话都不建 ──
+        //
+        // 这条路绕开了整个「会话 → 系统确认 → 再提交」的循环，也不需要 INSTALL_PACKAGES、
+        // 不需要模块接管，不关心分区是不是 EROFS / dm-verity（pm 自己走系统的安装流程），
+        // 而且天生就是静默安装。root 不可用时才落回下面的会话流程。
+        when (val root = installWithRoot(apk, splits, allowDowngrade, testOnlyApk, onProgress)) {
+            RootInstallResult.Ok -> {
+                Bus.outcome = Outcome(
+                    success = true,
+                    packageName = packageName,
+                    message = tr("安装成功", "Installed"),
+                    statusCode = 0
+                )
+                return@withContext ROOT_SESSION_ID
+            }
+            is RootInstallResult.Failed -> {
+                Bus.outcome = Outcome(
+                    success = false,
+                    packageName = packageName,
+                    message = root.message,
+                    statusCode = -1
+                )
+                return@withContext -1
+            }
+            RootInstallResult.NotRooted -> Unit
+        }
+
         var sessionId = -1
         try {
             val params = PackageInstaller.SessionParams(
@@ -128,7 +232,7 @@ object InstallEngine {
                 // 安装途径统一记成 shell（不是我们自己的包名）：应用详情页的「安装途径」
                 // 那一行读的就是这个值，记成 com.android.packageinstaller 会显得很怪。
                 if (safeMode) {
-                    runCatching { setInstallerPackageName(installerPkg) }
+                    applyInstallerPackage(context, this, installerPkg)
                     if (Build.VERSION.SDK_INT >= 33) {
                         runCatching { setPackageSource(PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE) }
                     }
@@ -136,7 +240,7 @@ object InstallEngine {
                     // 只对这类包补上，普通包维持安全模式原来的策略。
                     if (testOnlyApk) VerificationBypass.addInstallFlag(this, 0x00000004)
                 } else {
-                    runCatching { setInstallerPackageName(installerPkg) }
+                    applyInstallerPackage(context, this, installerPkg)
                     if (Build.VERSION.SDK_INT >= 33) {
                         runCatching { setPackageSource(PackageInstaller.PACKAGE_SOURCE_STORE) }
                     }
@@ -200,6 +304,9 @@ object InstallEngine {
 
                 session.commit(pending.intentSender)
             }
+            // 记下来：同一个会话再 commit 一次，在没有 INSTALL_PACKAGES 时必然又回
+            // STATUS_PENDING_USER_ACTION（就是那个无限循环），接收器靠这个标记识别。
+            InstallConfirmGuard.markCommitted(sessionId)
             sessionId
         } catch (t: Throwable) {
             Log.w(TAG, "install failed", t)
@@ -307,12 +414,22 @@ object InstallEngine {
      * 设备端正确的分片写法是把 base 和分片依次作为 `pm install` 的路径参数。
      * 少数旧环境仍只支持旧命令时再回退试一次；两者都失败时保留有意义的真实错误。
      */
-    internal suspend fun installApksAsRoot(apks: List<File>): Pair<Boolean, String> {
+    internal suspend fun installApksAsRoot(
+        apks: List<File>,
+        allowDowngrade: Boolean = true,
+        allowTest: Boolean = true,
+        timeoutSec: Long = 0
+    ): Pair<Boolean, String> {
         if (apks.isEmpty()) return false to "no APK to install"
         val paths = apks.joinToString(" ") { shQuote(it.absolutePath) }
-        val modern = RootShell.run("pm install -r -d -t $paths")
+        val flags = buildString {
+            append("-r")
+            if (allowDowngrade) append(" -d")
+            if (allowTest) append(" -t")
+        }
+        val modern = RootShell.run("pm install $flags $paths", timeoutSec)
         if (apks.size == 1 || (modern.first && modern.second.contains("Success"))) return modern
-        val legacy = RootShell.run("pm install-multiple -r -d -t $paths")
+        val legacy = RootShell.run("pm install-multiple $flags $paths", timeoutSec)
         if (legacy.first && legacy.second.contains("Success")) return legacy
         // Android 17 的 pm install-multiple 只会回 Unknown command，别用这行覆盖真正失败原因。
         return if (legacy.second.contains("Unknown command", ignoreCase = true)) modern else legacy
