@@ -1,6 +1,5 @@
 package com.panl.installer.core
 
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.util.Log
@@ -45,11 +44,10 @@ object InstallConfirmGuard {
      * （包可见性对 ACTION_CONFIRM_INSTALL 这类系统 action 的解析没有影响）。
      */
     fun resolvesToSelf(context: Context, confirm: Intent): Boolean {
-        val component = confirm.component ?: runCatching {
-            confirm.resolveActivity(context.packageManager)?.activityInfo?.let {
-                ComponentName(it.packageName, it.name)
-            }
-        }.getOrNull()
+        // Intent.resolveActivity(PackageManager) 直接返回 ComponentName；
+        // 返回 ResolveInfo 的是 PackageManager.resolveActivity(Intent, flags)。
+        val component = confirm.component
+            ?: runCatching { confirm.resolveActivity(context.packageManager) }.getOrNull()
         val self = component?.packageName == context.packageName
         Log.i(TAG, "confirm target=$component self=$self")
         return self

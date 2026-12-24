@@ -57,7 +57,10 @@ class UninstallActivity : SeamlessActivity() {
         if (::controller.isInitialized) controller.handleIntent(intent)
     }
 
-    private companion object {
-        const val TAG = "UninstallActivity"
+    companion object {
+        /** 应用内「已安装应用」列表点进来时带的包名。 */
+        const val EXTRA_PACKAGE = "com.panl.installer.extra.PACKAGE"
+
+        private const val TAG = "UninstallActivity"
     }
 }
