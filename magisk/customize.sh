@@ -47,10 +47,28 @@ apk_for() {
 #      一个安装器都扫不到（`There must be exactly one installer; found []`，卡开机）。
 # 所以装了 NoMount 就只做「单文件重定向」，和分区是不是 EROFS / dm-verity 无关：
 # 分区一个字节都不写。
+# NoMount 的 nm 不一定在 PATH 里（模块脚本的 PATH 只有 /system/bin 等），
+# 这里把常见位置都试一遍，找到就用绝对路径调。
+NM_BIN=""
+find_nm() {
+    [ -n "$NM_BIN" ] && [ -x "$NM_BIN" ] && return 0
+    for c in "$(command -v nm 2>/dev/null)" \
+             /data/adb/modules/*/system/bin/nm \
+             /data/adb/modules/*/nm \
+             /data/adb/ksu/bin/nm \
+             /data/adb/ap/bin/nm; do
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            NM_BIN="$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
 detect_nomount() {
-    if command -v nm >/dev/null 2>&1 && nm version >/dev/null 2>&1; then
+    if find_nm && "$NM_BIN" version >/dev/null 2>&1; then
         NOMOUNT=1
-        ui_print "- NoMount detected: VFS redirect (nm rule add), no mounts"
+        ui_print "- NoMount detected ($NM_BIN): VFS redirect, no mounts"
     fi
 }
 
@@ -222,6 +240,18 @@ install_one() {
     # /data 下的文件默认是 adb_data_file 上下文，安装器进程读不到，必须改 system_file
     chcon u:object_r:system_file:s0 "$STORE/$apk" 2>/dev/null || true
 
+    # 同一个包名如果在 /data/app 里还有一份「更新」（例如之前用 APK 装过 PUI），
+    # PMS 会优先用 /data/app 那份，模块挂上去的这份等于白挂 —— 而且签名不一样还会
+    # 直接判定为签名冲突。这里只提醒，不动用户的数据。
+    for data_apk in $(pm path "$ipkg" 2>/dev/null | sed 's/^package://'); do
+        case "$data_apk" in
+            /data/app/*)
+                ui_print "- ! $ipkg is also installed in /data/app ($data_apk)"
+                ui_print "- ! Uninstall that copy first, or the module's system APK stays hidden"
+                ;;
+        esac
+    done
+
     echo "$ipkg|$apk|$target|$mode" >> "$CONF"
     found_any=1
 }
@@ -276,7 +306,18 @@ install_privapp_allowlist() {
         ipa_seen="$ipa_seen$ipa_perm_dir|"
         ipa_rel=$(privapp_rel_for_dir "$ipa_perm_dir")
         if [ -z "$ipa_rel" ]; then
-            ui_print "- ! No same-partition privapp overlay for $ipa_perm_dir, skipped"
+            # /my_product 这类分区没有 /system 软链，模块树和 bind 都放不进新文件。
+            # NoMount 可以往只读目录里注入新文件，那就用它的规则把白名单塞进去。
+            if [ "$NOMOUNT" = "1" ] && find_nm; then
+                ipa_new="$ipa_perm_dir/privapp-permissions-pui.xml"
+                if "$NM_BIN" rule add "$ipa_new" "$ipa_template" >/dev/null 2>&1; then
+                    ui_print "- privapp allowlist -> $ipa_new (NoMount)"
+                else
+                    ui_print "- ! NoMount could not inject $ipa_new"
+                fi
+            else
+                ui_print "- ! No same-partition privapp overlay for $ipa_perm_dir, skipped"
+            fi
             continue
         fi
         mkdir -p "$MODPATH/$ipa_rel" || abort "- Can't create $MODPATH/$ipa_rel"
@@ -306,7 +347,7 @@ apply_binds() {
 
         if [ "$mode" = "nomount" ]; then
             # NoMount 的重定向：只把这一个 APK 文件指过去，不产生挂载
-            if command -v nm >/dev/null 2>&1 && nm rule add "$target" "$SRC" >/dev/null 2>&1; then
+            if find_nm && "$NM_BIN" rule add "$target" "$SRC" >/dev/null 2>&1; then
                 ui_print "- Redirected (NoMount): $target"
             elif mount --bind "$SRC" "$target" 2>/dev/null; then
                 # NoMount 在但 nm 失败（LKM 没加载）：退回 bind，至少能用
@@ -350,7 +391,7 @@ hide_duplicates() {
                 d="$base/$name"
                 [ -d "$d" ] || continue
                 is_target_dir "$d" && continue
-                if command -v nm >/dev/null 2>&1 && nm rule add --whiteout "$d" >/dev/null 2>&1; then
+                if find_nm && "$NM_BIN" rule add --whiteout "$d" >/dev/null 2>&1; then
                     ui_print "- Hidden duplicate installer (NoMount whiteout): $d"
                 else
                     ui_print "- ! Can't hide duplicate installer: $d"

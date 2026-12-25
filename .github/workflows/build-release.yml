@@ -71,7 +71,7 @@ jobs:
           CODE=$(grep -oP 'versionCode = \K[0-9]+' composeApp/build.gradle.kts)
           echo "building $VER ($CODE)"
           mkdir -p out logs
-          for variant in standalone google; do
+          for variant in aosp standalone google; do
             ./gradlew --no-daemon --stacktrace :composeApp:clean > "logs/clean-$variant.log" 2>&1 || true
             if ! ./gradlew --no-daemon --stacktrace :composeApp:assembleRelease -PpuiVariant="$variant" \
                  > "logs/build-$variant.log" 2>&1; then

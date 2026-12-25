@@ -51,7 +51,11 @@ while IFS='|' read -r pkg apk target mode; do
     if [ "$mode" = "nomount" ]; then
         # NoMount：单文件 VFS 重定向，不产生挂载（NoMount 的规则只在 RAM 里，重启后由这里补回）
         chcon u:object_r:system_file:s0 "$SRC" 2>/dev/null
-        if command -v nm >/dev/null 2>&1 && nm rule add "$target" "$SRC" >/dev/null 2>&1; then
+        NM_BIN=""
+        for c in "$(command -v nm 2>/dev/null)" /data/adb/modules/*/system/bin/nm /data/adb/modules/*/nm /data/adb/ksu/bin/nm /data/adb/ap/bin/nm; do
+            if [ -n "$c" ] && [ -x "$c" ]; then NM_BIN="$c"; break; fi
+        done
+        if [ -n "$NM_BIN" ] && "$NM_BIN" rule add "$target" "$SRC" >/dev/null 2>&1; then
             echo "$pkg: nomount redirect ok -> $target" >> "$LOG"
         elif mount --bind "$SRC" "$target" 2>/dev/null; then
             echo "$pkg: nomount failed, bind ok -> $target" >> "$LOG"

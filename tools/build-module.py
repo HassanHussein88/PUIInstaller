@@ -50,9 +50,11 @@ def main():
     aosp = os.path.join(ROOT, "out", f"PUIInstaller-{version}-{code}.apk")
     google = os.path.join(ROOT, "out", f"PUIInstaller-google-{version}-{code}.apk")
 
-    missing = [p for p in (aosp, google) if not os.path.isfile(p)]
-    if missing:
-        sys.exit("没有 APK：\n  " + "\n  ".join(missing) + "\n先跑 tools/build.sh")
+    present = [(n, p) for n, p in (("files/PackageInstaller.apk", aosp),
+                                   ("files/GooglePackageInstaller.apk", google))
+               if os.path.isfile(p)]
+    if not present:
+        sys.exit("没有 APK：\n  " + aosp + "\n  " + google + "\n先跑 tools/build.sh")
 
     out = os.path.join(OUT_DIR, f"PUIInstaller-{version}-magisk.zip")
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -85,10 +87,7 @@ def main():
             zi.external_attr = mode << 16
             zi.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(zi, data)
-        for name, path in (
-            ("files/PackageInstaller.apk", aosp),
-            ("files/GooglePackageInstaller.apk", google),
-        ):
+        for name, path in present:
             zi = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
             zi.external_attr = 0o644 << 16
             zi.compress_type = zipfile.ZIP_DEFLATED
@@ -96,8 +95,8 @@ def main():
 
     print(f"module: {out}")
     print(f"  version {version} ({code})")
-    print(f"  aosp   {os.path.getsize(aosp)} B  {os.path.basename(aosp)}")
-    print(f"  google {os.path.getsize(google)} B  {os.path.basename(google)}")
+    for name, path in present:
+        print(f"  {name}  {os.path.getsize(path)} B")
     print(f"  zip    {os.path.getsize(out)} B")
 
 
