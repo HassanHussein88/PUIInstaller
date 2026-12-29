@@ -1,6 +1,7 @@
 package com.panl.installer.ui.install
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -84,7 +85,9 @@ sealed interface InstallUiState {
     data class Success(
         val info: ApkInfo,
         val deleted: Boolean,
-        val deleteFailed: Boolean
+        val deleteFailed: Boolean,
+        /** 失败是否因为后缀/哈希凭据无法确认；false 时按缺少写权限处理。 */
+        val deleteUnsupported: Boolean = false
     ) : InstallUiState
     data class Failed(val info: ApkInfo?, val message: String) : InstallUiState
 
@@ -201,11 +204,40 @@ class InstallController(
             return
         }
 
-        // 排查第三方（小布助手等）传包问题时看这一行：action / 地址 / mime / 多选片段数
+        // 排查第三方（小布助手、游戏更新等）传包问题时看这一行：action / 地址 / mime /
+        // 多选片段数 / 授权标志 / 本进程对每个 URI 的读权限检查结果。
+        val flags = intent.flags
+        val grantRead = (flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0
+        val grantUris = (listOfNotNull(intent.data) + intent.sharedStreams()).distinct()
+        val permissionChecks = if (grantUris.isEmpty()) {
+            "none"
+        } else {
+            grantUris.take(4).joinToString("; ") { uri ->
+                val state = if (uri.scheme == "content") {
+                    runCatching {
+                        activity.checkUriPermission(
+                            uri,
+                            android.os.Process.myPid(),
+                            android.os.Process.myUid(),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }.getOrNull()
+                } else null
+                val check = when (state) {
+                    PackageManager.PERMISSION_GRANTED -> "granted"
+                    PackageManager.PERMISSION_DENIED -> "denied"
+                    null -> "n/a"
+                    else -> "code=$state"
+                }
+                "$uri=>$check"
+            }
+        }
         InstallerLog.record(
             activity, "OPEN",
             "intent action=${intent.action} data=${intent.data} type=${intent.type} " +
-                "clip=${intent.clipData?.itemCount ?: 0}"
+                "clip=${intent.clipData?.itemCount ?: 0} " +
+                "flags=0x${Integer.toHexString(flags)} grantRead=$grantRead " +
+                "checkUriPermission=[$permissionChecks]"
         )
 
         if (adbRequest != null) {
@@ -1098,11 +1130,16 @@ class InstallController(
                 pendingDelete = true
                 state = InstallUiState.Success(info, deleted = false, deleteFailed = false)
             } else if (shouldDelete) {
-                val ok = withContext(Dispatchers.IO) {
-                    SourceCleaner.delete(activity, sourceUri, null)
+                val result = withContext(Dispatchers.IO) {
+                    SourceCleaner.deleteDetailed(activity, sourceUri, info.file)
                 }
-                if (ok) sourceExists = false
-                state = InstallUiState.Success(info, deleted = ok, deleteFailed = !ok)
+                if (result.deleted) sourceExists = false
+                state = InstallUiState.Success(
+                    info,
+                    deleted = result.deleted,
+                    deleteFailed = !result.deleted,
+                    deleteUnsupported = result.unsupportedType
+                )
             } else {
                 state = InstallUiState.Success(info, deleted = false, deleteFailed = false)
             }
@@ -1145,9 +1182,15 @@ class InstallController(
         if (adbRequest != null) return
         val current = state as? InstallUiState.Success ?: return
         activity.lifecycleScope.launch {
-            val ok = withContext(Dispatchers.IO) { SourceCleaner.delete(activity, sourceUri, null) }
-            if (ok) sourceExists = false
-            state = current.copy(deleted = ok, deleteFailed = !ok)
+            val result = withContext(Dispatchers.IO) {
+                SourceCleaner.deleteDetailed(activity, sourceUri, current.info.file)
+            }
+            if (result.deleted) sourceExists = false
+            state = current.copy(
+                deleted = result.deleted,
+                deleteFailed = !result.deleted,
+                deleteUnsupported = result.unsupportedType
+            )
         }
     }
 

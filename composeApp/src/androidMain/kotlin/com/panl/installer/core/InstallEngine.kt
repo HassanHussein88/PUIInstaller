@@ -35,12 +35,20 @@ object InstallEngine {
     const val INSTALLER_PACKAGE = "com.android.shell"
 
     /**
-     * 这次安装登记给系统的「安装途径」：来源预设的第一项。
+     * 这次安装登记给系统的「安装途径」：来源预设的第一项；普通应用返回 null。
      *
      * 以前写死 shell，设置里把来源改成只剩 com.android.vending 也没用 ——
-     * 应用详情页的「安装途径」永远还是 com.android.shell。
+     * 应用详情页的「安装途径」永远还是 com.android.shell。现在只有拿得到
+     * INSTALL_PACKAGES 的系统安装器才登记来源预设；普通应用留空，交给系统处理。
      */
-    private fun resolveInstallerPackage(context: Context): String {
+    private fun resolveInstallerPackage(context: Context): String? {
+        // 普通应用（无 INSTALL_PACKAGES）不能在会话上登记别人的安装途径：
+        // PackageInstallerService.createSessionInternal() 会走 AppOpsManager.checkPackage()
+        // 校验 installerPackageName 属于调用方 UID，否则抛
+        // SecurityException: Package com.android.vending does not belong to <uid>。
+        // 这不是“会话创建后可以忽略的伪装失败”，而是 createSession 直接拒绝；因此此时留空，
+        // 让系统按普通应用会话处理（commit 后返回 STATUS_PENDING_USER_ACTION 弹确认框）。
+        if (!PackageUtils.hasInstallPermission(context)) return null
         val preferred = runCatching { Settings.get(context).preferredInstallerPackage }
             .getOrNull()
             ?.trim()
@@ -122,13 +130,17 @@ object InstallEngine {
                     }
                 }
 
+                // 只有持 INSTALL_PACKAGES 的系统安装器才能把会话登记成别的安装途径；
+                // 普通应用留空，由系统按调用方处理，否则 createSession 会被 SecurityException 拒绝。
+                if (installerPkg != null) {
+                    runCatching { setInstallerPackageName(installerPkg) }
+                }
                 // ---- 安全模式 ----
                 // 关：伪造安装者 + 测试包 + 低 targetSdk 绕过，尽量让系统把这次安装当成商店来源；
                 // 开：老老实实用自己当安装者，只保留安装能力。
-                // 安装途径统一记成 shell（不是我们自己的包名）：应用详情页的「安装途径」
-                // 那一行读的就是这个值，记成 com.android.packageinstaller 会显得很怪。
+                // 安装途径只有系统安装器才登记成来源预设第一项（应用详情页的「安装途径」）；
+                // 普通应用没有该权限时上面的 installerPkg 为 null，不写入任何外部包名。
                 if (safeMode) {
-                    runCatching { setInstallerPackageName(installerPkg) }
                     if (Build.VERSION.SDK_INT >= 33) {
                         runCatching { setPackageSource(PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE) }
                     }
@@ -136,7 +148,6 @@ object InstallEngine {
                     // 只对这类包补上，普通包维持安全模式原来的策略。
                     if (testOnlyApk) VerificationBypass.addInstallFlag(this, 0x00000004)
                 } else {
-                    runCatching { setInstallerPackageName(installerPkg) }
                     if (Build.VERSION.SDK_INT >= 33) {
                         runCatching { setPackageSource(PackageInstaller.PACKAGE_SOURCE_STORE) }
                     }
@@ -361,51 +372,75 @@ object SourceCleaner {
 
     private const val TAG = "SourceCleaner"
 
-    suspend fun delete(context: Context, uri: Uri?, staged: File?): Boolean {
+    /** 删除结果：deleted 仅表示源 URI 是否真正消失；unsupportedType 表示失败是否由后缀/凭据校验引起。 */
+    data class DeleteResult(val deleted: Boolean, val unsupportedType: Boolean = false)
+
+    private class DeleteFlags {
+        var unsupportedType = false
+    }
+
+    suspend fun delete(context: Context, uri: Uri?, staged: File?): Boolean =
+        deleteDetailed(context, uri, staged).deleted
+
+    suspend fun deleteDetailed(context: Context, uri: Uri?, staged: File?): DeleteResult {
         var ok = false
-        staged?.let { ok = it.delete() || ok }
-        if (uri == null) return ok
+        val flags = DeleteFlags()
+        // QQ 音乐等应用内更新会把 APK 命名成 .res（或其它非标准后缀）。
+        // 这类后缀不加入全局白名单；先记下本次安装源文件的 SHA-256，
+        // 后面每一条删除真实路径的分支都必须删到同一个哈希的文件才放行。
+        val proofStaged = staged?.takeIf { it.isFile && !isDeletableName(it.name) }
+        val proofDigest = proofStaged?.let(::sha256Of)
+        // 标准后缀的暂存副本直接清掉；非标准后缀的副本是删除凭据，
+        // 只有源安装包确实删掉后才清理，失败时保留下来以便用户授权后重试。
+        // 这里只是清掉我们自己的暂存副本，不能把它算成「源安装包已删除」：
+        // 源 URI 删不掉时，结果页必须继续显示源文件还在 / 允许重试。
+        if (proofStaged == null) staged?.delete()
+        if (uri == null) return DeleteResult(false)
 
         when (uri.scheme?.lowercase()) {
             "file" -> {
                 val path = uri.path
-                ok = deletePath(path) || ok
-                if (!ok) ok = deleteViaRoot(path) || ok
+                ok = deletePath(path, proofDigest, flags) || ok
+                if (!ok) ok = deleteViaRoot(path, proofDigest, flags) || ok
             }
 
             "content" -> {
                 // 真实路径先算出来：删成功之后 provider 里的条目就没了，再查只会拿到 null。
                 // 两条都算只为日志，出问题能一眼看出卡在哪一步。
                 val dataPath = resolvePath(context, uri)
-                val fdPath = pathFromFd(context, uri)
+                val fdPath = pathFromFd(context, uri, allowNonStandard = proofDigest != null, flags = flags)
                 val real = dataPath ?: fdPath
 
                 // 1. 有写权限时直接删
-                ok = runCatching { context.contentResolver.delete(uri, null, null) > 0 }
-                    .getOrDefault(false) || ok
-                // 2. SAF 文档
+                val resolverDeleted = runCatching { context.contentResolver.delete(uri, null, null) > 0 }
+                    .getOrDefault(false)
+                if (resolverDeleted && !exists(context, uri)) ok = true
+                // 2. SAF 文档：非 DocumentsProvider 的 ContentProvider.call 默认返回 null 且不抛异常，
+                //    DocumentsContract.deleteDocument 在这种 provider 上会“报成功但没删”。必须复核。
                 if (!ok) {
-                    ok = runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
-                        .getOrDefault(false) || ok
+                    val docsDeleted = runCatching {
+                        DocumentsContract.deleteDocument(context.contentResolver, uri)
+                    }.getOrDefault(false)
+                    if (docsDeleted && !exists(context, uri)) ok = true
                 }
                 // 3. 真实路径直接删
-                if (!ok) ok = deletePath(real) || ok
+                if (!ok) ok = deletePath(real, proofDigest, flags) || ok
                 // 4. ROOT 兜底：聊天软件的缓存在别的应用私有目录里，普通权限永远删不掉
-                if (!ok) ok = deleteViaRoot(real) || ok
+                if (!ok) ok = deleteViaRoot(real, proofDigest, flags) || ok
                 // 5. real 为 null 也别放弃：按 URI 结构猜路径（文件管理器的 root/... 前缀、
                 //    别的应用的 FileProvider），再用 ROOT 进去删
                 if (!ok) {
-                    for (guess in guessPaths(context, uri)) {
-                        if (deleteViaRoot(guess)) { ok = true; break }
+                    for (guess in guessPaths(context, uri, allowNonStandard = proofDigest != null)) {
+                        if (deleteViaRoot(guess, proofDigest, flags)) { ok = true; break }
                     }
                 }
                 // 6. 最后招：在那个应用的私有目录里按「同名 + 同大小」找一遍（Telegram 这种）
-                if (!ok) ok = findByRoot(context, uri) || ok
-                Log.i(TAG, "content uri=$uri data=$dataPath fd=$fdPath deleted=$ok")
+                if (!ok) ok = findByRoot(context, uri, proofDigest, flags) || ok
+                Log.i(TAG, "content uri=$uri data=$dataPath fd=$fdPath proof=${proofDigest != null} deleted=$ok")
                 if (!ok) {
                     InstallerLog.record(
                         context, "CLEAN",
-                        "删除安装包失败 uri=$uri data=$dataPath fd=$fdPath"
+                        "删除安装包失败 uri=$uri data=$dataPath fd=$fdPath proof=${proofDigest != null}"
                     )
                 }
             }
@@ -415,9 +450,10 @@ object SourceCleaner {
         // 以「现在还在不在」为准，别把已删除报成失败。
         if (!ok && !exists(context, uri)) {
             Log.i(TAG, "source already gone: $uri")
-            return true
+            ok = true
         }
-        return ok
+        if (ok) staged?.delete()
+        return DeleteResult(deleted = ok, unsupportedType = !ok && flags.unsupportedType)
     }
 
     /** 这个安装包还在不在。file 看文件系统，content 走 provider 查一次。 */
@@ -425,23 +461,72 @@ object SourceCleaner {
         if (uri == null) return false
         return when (uri.scheme?.lowercase()) {
             "file" -> uri.path?.let { File(it).exists() } ?: false
-            "content" -> runCatching {
-                context.contentResolver.query(
-                    uri,
-                    arrayOf(android.provider.OpenableColumns.SIZE),
-                    null, null, null
-                )?.use { it.moveToFirst() } ?: false
-                // 查不了（provider 抛权限/异常）时按「还在」处理，别把按钮藏掉
-            }.getOrDefault(true)
+            "content" -> isStillPresent(context, uri)
             else -> false
         }
     }
 
-    private fun deletePath(path: String?): Boolean {
+    /**
+     * content:// 源文件是否还在。
+     *
+     * 先查 provider；有的下载器/FileProvider 不实现 query（返回 null 或抛异常），但可以
+     * openFileDescriptor。再打开一次 fd 作为第二证据。只有两边都明确说没有才认为已消失；
+     * 查询/授权异常按「还在」处理，避免把界面上的删除按钮误隐藏。
+     */
+    private fun isStillPresent(context: Context, uri: Uri): Boolean {
+        val queried = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(android.provider.OpenableColumns.SIZE),
+                null, null, null
+            )?.use { it.moveToFirst() }
+        }
+        if (queried.getOrNull() == true) return true
+
+        val opened = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+        }
+        if (opened.getOrNull() == true) return true
+
+        // provider 明确报 FileNotFoundException 才算不见了。
+        if (queried.exceptionOrNull() is java.io.FileNotFoundException ||
+            opened.exceptionOrNull() is java.io.FileNotFoundException
+        ) return false
+        // query 返回空 cursor、open fd 也返回 null/false，两边一致才当作已删除。
+        if (queried.isSuccess && queried.getOrNull() == false &&
+            opened.isSuccess && opened.getOrNull() == false
+        ) return false
+        // 查询/授权异常等无法判断时保守当作仍在。
+        return true
+    }
+
+    private fun deletePath(
+        path: String?,
+        proofDigest: String? = null,
+        flags: DeleteFlags = DeleteFlags()
+    ): Boolean {
         if (path.isNullOrBlank()) return false
         val file = File(path)
         // exists() 在「别的应用的 Android/data」里恒为 false，所以这里只能当快速通道
         if (!file.exists()) return false
+        if (!isDeletableName(path)) {
+            val expected = proofDigest
+            if (expected == null) {
+                flags.unsupportedType = true
+                Log.w(TAG, "refuse to delete non-APK suffix without source digest: $path")
+                return false
+            }
+            val actual = sha256Of(file)
+            if (actual != null && !actual.equals(expected, ignoreCase = true)) {
+                flags.unsupportedType = true
+                Log.w(TAG, "refuse to delete non-APK suffix without matching source digest: $path")
+                return false
+            }
+            if (actual == null) {
+                Log.w(TAG, "can't read non-APK suffix for digest check: $path")
+                return false
+            }
+        }
         return runCatching { file.delete() }.getOrDefault(false)
     }
 
@@ -453,15 +538,25 @@ object SourceCleaner {
      * 必须用 readlink 而不是 File.canonicalPath：后者要逐级 stat，
      * 遇到别的应用的 `Android/data` 会 EACCES，退化成 `/proc/self/fd/12` 这种废值。
      */
-    private fun pathFromFd(context: Context, uri: Uri): String? = runCatching {
+    private fun pathFromFd(
+        context: Context,
+        uri: Uri,
+        allowNonStandard: Boolean = false,
+        flags: DeleteFlags? = null
+    ): String? = runCatching {
         context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
             val link = "/proc/self/fd/${pfd.fd}"
             // readlink 只需要 fd 本身，不需要对目标文件有任何权限
             val real = android.system.Os.readlink(link)
             // 管道 / socket 会返回 "pipe:[123]"，不是路径
-            real?.takeIf { it.startsWith("/") }
-                ?.takeIf { isDeletableName(it) }
-                ?.let(::normalizeMount)
+            real?.takeIf { it.startsWith("/") }?.let(::normalizeMount)?.let { path ->
+                if (allowNonStandard || isDeletableName(path)) {
+                    path
+                } else {
+                    flags?.unsupportedType = true
+                    null
+                }
+            }
         }
     }.getOrElse {
         Log.i(TAG, "fd lookup failed for $uri: ${it.javaClass.simpleName} ${it.message}")
@@ -485,7 +580,8 @@ object SourceCleaner {
         return path
     }
 
-    /** 只允许删安装包这类文件：从 provider 反查出来的路径，多一道保险。 */
+    /** 只允许删安装包这类文件：从 provider 反查出来的路径，多一道保险。
+     *  非标准后缀（.res 等）只有在命中本次安装源 APK 的 SHA-256 时才会被 [delete] 放行。 */
     private fun isDeletableName(path: String?): Boolean {
         if (path.isNullOrBlank()) return false
         val n = path.lowercase()
@@ -496,12 +592,34 @@ object SourceCleaner {
     /**
      * 用 ROOT 删一个真实路径。
      *
-     * 只对 `.apk` 生效 —— 这条路径是从 provider 反查出来的，多加一道保险，
-     * 免得哪天 provider 给个奇怪的 fd 就把别的东西删了。
+     * 标准的安装包后缀直接放行；`.res` 等改过名的安装包必须先由 root 计算 SHA-256，
+     * 确认与本次安装源 APK 的哈希一致（[proofDigest]），才执行 rm，避免误删普通资源文件。
      * 删除结果用 su 自己确认：应用侧 stat 不到别人的目录，`File.exists()` 会骗人。
      */
-    private suspend fun deleteViaRoot(path: String?): Boolean {
-        if (!isDeletableName(path)) return false
+    private suspend fun deleteViaRoot(
+        path: String?,
+        proofDigest: String? = null,
+        flags: DeleteFlags = DeleteFlags()
+    ): Boolean {
+        if (path.isNullOrBlank()) return false
+        if (!isDeletableName(path)) {
+            val expected = proofDigest
+            if (expected == null) {
+                flags.unsupportedType = true
+                Log.w(TAG, "refuse root delete: suffix not allowed or source digest missing: $path")
+                return false
+            }
+            val actual = rootSha256(path)
+            if (actual == null) {
+                Log.w(TAG, "root digest check unavailable: $path")
+                return false
+            }
+            if (!actual.equals(expected, ignoreCase = true)) {
+                flags.unsupportedType = true
+                Log.w(TAG, "refuse root delete: source digest mismatch: $path")
+                return false
+            }
+        }
         val real = path!!
         val quoted = "'" + real.replace("'", "'\\''") + "'"
         val command = "rm -f $quoted; if [ -e $quoted ]; then echo STILL; else echo GONE; fi"
@@ -522,9 +640,10 @@ object SourceCleaner {
      * 2. 别的应用的 FileProvider（Telegram / QQ 之类）：
      *    authority 一般就是包名加后缀，拼成 `<dataDir>/<uri 里的相对路径>`，几个常见根目录都试一遍。
      *
-     * 只产出 `.apk/.apks/.xapk/.apkm` 结尾的候选（[deleteViaRoot] 里还会再校验一次）。
+     * 默认只产出 `.apk/.apks/.xapk/.apkm` 结尾的候选；[allowNonStandard] 时也产出其它后缀，
+     * 但 [deleteViaRoot] 仍必须先用 [proofDigest] 验证内容哈希。
      */
-    private fun guessPaths(context: Context, uri: Uri): List<String> {
+    private fun guessPaths(context: Context, uri: Uri, allowNonStandard: Boolean = false): List<String> {
         if (uri.scheme?.lowercase() != "content") return emptyList()
         val segs = uri.pathSegments.orEmpty()
         val out = mutableListOf<String>()
@@ -558,7 +677,7 @@ object SourceCleaner {
                 }
             }
         }
-        return out.distinct().filter { isDeletableName(it) }
+        return out.distinct().filter { if (allowNonStandard) it.startsWith("/") else isDeletableName(it) }
     }
 
     /**
@@ -568,7 +687,12 @@ object SourceCleaner {
      * URI 里只剩个 authority。所以用 provider 提供的 DISPLAY_NAME 和 SIZE 去 `find` 匹配，
      * 只在该应用自己的 dataDir 里搜，不动别处。
      */
-    private suspend fun findByRoot(context: Context, uri: Uri): Boolean {
+    private suspend fun findByRoot(
+        context: Context,
+        uri: Uri,
+        proofDigest: String? = null,
+        flags: DeleteFlags = DeleteFlags()
+    ): Boolean {
         val authority = uri.authority.orEmpty()
         val pkgCandidates = listOf(
             authority,
@@ -591,7 +715,10 @@ object SourceCleaner {
                 }
             }
         }
-        val fileName = name?.takeIf { isDeletableName(it) } ?: return false
+        val fileName = name?.takeIf { isDeletableName(it) || proofDigest != null } ?: run {
+            if (!name.isNullOrBlank() && !isDeletableName(name)) flags.unsupportedType = true
+            return false
+        }
 
         for (pkg in pkgCandidates) {
             // 内部私有目录 + 外部私有目录都要搜：Telegram 这类常把下载缓存放到
@@ -612,15 +739,41 @@ object SourceCleaner {
                     val (_, out) = kotlinx.coroutines.withTimeoutOrNull(15_000) {
                         RootShell.run(cmd)
                     } ?: (false to "")
-                    hits += out.lineSequence().map { it.trim() }.filter { it.startsWith("/") && isDeletableName(it) }
+                    hits += out.lineSequence().map { it.trim() }.filter {
+                        it.startsWith("/") && (proofDigest != null || isDeletableName(it))
+                    }
                 }
                 for (hit in hits) {
                     Log.i(TAG, "root find hit: $hit")
-                    if (deleteViaRoot(hit)) return true
+                    if (deleteViaRoot(hit, proofDigest, flags)) return true
                 }
             }
         }
         return false
+    }
+
+    /** 分段计算文件 SHA-256，避免把大安装包整个读进内存。 */
+    private fun sha256Of(file: File): String? = runCatching {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
+    /** 在 root shell 里给候选路径算 SHA-256（别的应用私有目录里应用自己读不到）。 */
+    private suspend fun rootSha256(path: String): String? {
+        val quoted = "'" + path.replace("'", "'\\''") + "'"
+        val out = kotlinx.coroutines.withTimeoutOrNull(20_000) {
+            RootShell.run("sha256sum $quoted 2>/dev/null")
+        }?.second ?: return null
+        val match = Regex("(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])").find(out) ?: return null
+        return match.value.lowercase()
     }
 
     /** content:// → 真实路径。只有拿到 MANAGE_EXTERNAL_STORAGE 才尝试，否则一定失败。 */

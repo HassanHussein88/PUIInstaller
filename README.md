@@ -61,6 +61,18 @@ ColorOS 的 Google 安装器是 OEM 重新签过的，testkey 对不上。这里
 > 换 ROM / 换签名后需要重新确认：`apksigner verify --print-certs` 对比系统 APK 的证书。
 > 签名一致时可以 `adb install -r`；不一致时只能模块覆盖（本模块会自动处理）。
 
+> **普通应用模式（没有 `INSTALL_PACKAGES`）**：`PackageInstallerService` 会校验会话上登记的
+> `installerPackageName` 必须属于调用方 UID，所以 PUI 此时不会写入来源预设里的第三方包名
+> （如 `com.android.vending` / `com.android.shell`），而是留空走普通会话，commit 后由系统弹出
+> 确认界面。来源预设仍用于来源拦截；「安装途径」的伪造记录只对持有 `INSTALL_PACKAGES` 的
+> 系统安装器生效。
+
+> **应用内更新分享的安装包**：优先使用分享方通过 Intent 授予的临时读权限。只有文件名是
+> 安装包 / 压缩包且 Provider 类名或 authority 含 `fileprovider`（大小写不敏感，兼容
+> 王者荣耀 `ApolloFileprovider` 这类自定义 Provider 类名）时，缺少临时授权才会在已授权
+> ROOT 下用 `content read` 读取原 URI 并暂存；失败时保留「重新选择文件」入口，且 `OPEN`
+> 日志会记录 Intent flags、`FLAG_GRANT_READ_URI_PERMISSION` 与 `checkUriPermission` 结果。
+
 ---
 
 ## 二
@@ -96,7 +108,13 @@ ColorOS 的 Google 安装器是 OEM 重新签过的，testkey 对不上。这里
 - 设置 → 安装 → **安装后删除安装包**（另有「删除前确认」二级开关）；
 - 安装成功后：先删暂存副本，再按开关删源文件；源是 `content://` 时依次尝试
   `ContentResolver.delete` → `DocumentsContract.deleteDocument` → 真实路径删除；
-- 结果页会明确显示「已删除安装包」或「安装包未能删除（没有写入权限）」，
+  这两个删除接口返回成功后会再确认源是否真的消失，避免不实现删除的 provider 造成假成功；
+- 标准安装包后缀（`.apk` / `.apk.1` / `.apks` / `.xapk` / `.apkm`）直接允许删除。
+  QQ 音乐等应用内更新会用 `.res` 等非标准后缀分享 APK；这类后缀**不加入全局白名单**，
+  而是以本次安装源 APK 的 SHA-256 为凭据：只有 fd / 真实路径 / ROOT / 按名查找命中的
+  文件哈希与源 APK 一致，且确有删除权限时才删除，避免放行普通 `.res` 资源文件；
+- 结果页会明确显示「已删除安装包」；失败时区分「安装包未能删除（没有写入权限）」与
+  「安装包未能删除（文件类型不受支持或无法验证）」，
   设置关掉时结果页也提供手动「删除安装包」按钮；
 - 已声明 `MANAGE_EXTERNAL_STORAGE`，设置页有「文件访问权限」入口，
   用于处理 `file://` 形式的安装包（公共目录直读直删）。

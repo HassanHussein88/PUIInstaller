@@ -1134,11 +1134,20 @@ private fun SuccessSheet(
             if (state.deleted || state.deleteFailed) {
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    if (state.deleted) tr("已删除安装包", "APK deleted") else tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)"),
+                    if (state.deleted) {
+                        tr("已删除安装包", "APK deleted")
+                    } else if (state.deleteUnsupported) {
+                        tr(
+                            "安装包未能删除（文件类型不受支持或无法验证）",
+                            "Couldn't delete the APK (unsupported type or couldn't verify it)"
+                        )
+                    } else {
+                        tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (state.deleted) scheme.primary else scheme.error
                 )
-                if (state.deleteFailed) {
+                if (state.deleteFailed && !state.deleteUnsupported) {
                     Spacer(Modifier.height(4.dp))
                     Text(
                         tr(
@@ -1273,11 +1282,20 @@ private fun SuccessSheetTwoColumn(
             if (state.deleted || state.deleteFailed) {
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    if (state.deleted) tr("已删除安装包", "APK deleted") else tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)"),
+                    if (state.deleted) {
+                        tr("已删除安装包", "APK deleted")
+                    } else if (state.deleteUnsupported) {
+                        tr(
+                            "安装包未能删除（文件类型不受支持或无法验证）",
+                            "Couldn't delete the APK (unsupported type or couldn't verify it)"
+                        )
+                    } else {
+                        tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (state.deleted) scheme.primary else scheme.error
                 )
-                if (state.deleteFailed) {
+                if (state.deleteFailed && !state.deleteUnsupported) {
                     Spacer(Modifier.height(2.dp))
                     Text(
                         tr(

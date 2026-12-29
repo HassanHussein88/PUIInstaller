@@ -219,7 +219,7 @@ class LiveInstallService : Service() {
         if (adbRequest != null) {
             withContext(Dispatchers.IO) { AdbStage.cleanup(applicationContext, adbRequest) }
         } else if (settings.deleteApkAfterInstall && sourceUri != null) {
-            withContext(Dispatchers.IO) { SourceCleaner.delete(this@LiveInstallService, sourceUri, null) }
+            withContext(Dispatchers.IO) { SourceCleaner.delete(this@LiveInstallService, sourceUri, file) }
         }
         // 只删自己的缓存副本，file:// 传进来的是用户原文件
         withContext(Dispatchers.IO) {

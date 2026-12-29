@@ -115,6 +115,7 @@ internal val polishOverrides: Map<String, String> = mapOf(
     "安装完成" to "Instalacja zakończona",
     "已删除安装包" to "APK usunięty",
     "安装包未能删除（没有写入权限）" to "Nie udało się usunąć APK (brak prawa zapisu)",
+    "安装包未能删除（文件类型不受支持或无法验证）" to "Nie udało się usunąć APK (nieobsługiwany typ lub nie udało się zweryfikować)",
     "删除安装包" to "Usuń APK",
     "完成" to "Gotowe",
     "打开" to "Otwórz",

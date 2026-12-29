@@ -115,6 +115,7 @@ internal val danishOverrides: Map<String, String> = mapOf(
     "安装完成" to "Installation fuldført",
     "已删除安装包" to "APK slettet",
     "安装包未能删除（没有写入权限）" to "APK kunne ikke slettes (ingen skriverettighed)",
+    "安装包未能删除（文件类型不受支持或无法验证）" to "APK kunne ikke slettes (ikke-understøttet type eller kunne ikke bekræftes)",
     "删除安装包" to "Slet APK",
     "完成" to "Færdig",
     "打开" to "Åbn",

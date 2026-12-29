@@ -115,6 +115,7 @@ internal val dutchOverrides: Map<String, String> = mapOf(
     "安装完成" to "Installatie voltooid",
     "已删除安装包" to "APK verwijderd",
     "安装包未能删除（没有写入权限）" to "APK kon niet worden verwijderd (geen schrijfrecht)",
+    "安装包未能删除（文件类型不受支持或无法验证）" to "APK kon niet worden verwijderd (niet-ondersteund type of kon niet worden geverifieerd)",
     "删除安装包" to "APK verwijderen",
     "完成" to "Klaar",
     "打开" to "Openen",
