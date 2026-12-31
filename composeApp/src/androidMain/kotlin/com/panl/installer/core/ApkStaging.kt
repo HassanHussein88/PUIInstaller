@@ -131,18 +131,30 @@ object ApkStaging {
 
         // 真正位于其他应用私有目录（如 QQ 的 Android/data/.../cache/share）里的共享文件
         // 无法直接读。有 root 时由 root 通过原 URI 读取，避免绕过 provider 自己解析路径。
-        // 只对 FileProvider 的安装包/压缩包启用，不能拿 root 去读任意 provider 的无授权内容。
-        // 用户拒绝授权或没有 root 时继续返回失败，不会卡住。
-        if (isPermissionFailure(failure) && canUseRootFallback(context, uri)) {
-            target.delete()
-            if (copyContentUriAsRoot(uri, target)) {
+        // 只对明确作为文件分享入口的 provider + 安装包/压缩包启用，不能拿 root 去读任意
+        // provider 的无授权内容。用户拒绝授权或没有 root 时继续返回失败，不会卡住。
+        if (isPermissionFailure(failure)) {
+            if (canUseRootFallback(context, uri)) {
+                target.delete()
+                if (copyContentUriAsRoot(uri, target)) {
+                    InstallerLog.record(
+                        context, "OPEN",
+                        "共享流无读取权限，已用 root 读取并暂存到 ${target.name}（${failureSummary(failure)}）"
+                    )
+                    return StageResult.Ok(target, copied = true)
+                }
+                target.delete()
                 InstallerLog.record(
                     context, "OPEN",
-                    "共享流无读取权限，已用 root 读取并暂存到 ${target.name}（${failureSummary(failure)}）"
+                    "root 兜底读取失败：${providerSummary(context, uri)}（${failureSummary(failure)}）"
                 )
-                return StageResult.Ok(target, copied = true)
+            } else {
+                InstallerLog.record(
+                    context, "OPEN",
+                    "root 兜底未启用：provider 不具备文件分享标识或文件名不是安装包/压缩包" +
+                        "（${providerSummary(context, uri)}）"
+                )
             }
-            target.delete()
         }
         return StageResult.Failed(if (isPermissionFailure(failure)) Reason.NO_PERMISSION else Reason.READ_ERROR, failure)
     }
@@ -172,8 +184,10 @@ object ApkStaging {
     private val ROOT_FALLBACK_SUFFIXES = listOf(".apk", ".apk.1", ".apks", ".xapk", ".apkm", ".zip")
 
     /**
-     * root 兜底只处理「FileProvider + 安装包/压缩包文件名」：
-     * 前者说明 provider 本来就在向外分享文件，只是分享方没把本次读权限交过来；
+     * root 兜底只处理「文件分享型 provider + 安装包/压缩包文件名」：
+     * provider 类名或 authority 含 `fileprovider`（大小写不敏感）说明它本来就在向外分享文件，
+     * 只是分享方没把本次读权限交过来；有些 SDK（如王者荣耀的 ApolloFileprovider）类名是自定义
+     * Provider，但 authority 仍保留了文件分享语义，所以两处都要看。
      * 后者确保不会借 root 读取与安装无关的任意私有内容。
      */
     private fun canUseRootFallback(context: Context, uri: Uri): Boolean {
@@ -181,9 +195,24 @@ object ApkStaging {
         val provider = runCatching {
             context.packageManager.resolveContentProvider(authority, 0)
         }.getOrNull() ?: return false
-        if (!provider.name.orEmpty().endsWith("FileProvider")) return false
+        val providerSimpleName = provider.name.orEmpty().substringAfterLast('.')
+        val looksLikeFileProvider =
+            providerSimpleName.contains("fileprovider", ignoreCase = true) ||
+                authority.contains("fileprovider", ignoreCase = true)
+        if (!looksLikeFileProvider) return false
         val name = uri.lastPathSegment?.lowercase().orEmpty()
         return ROOT_FALLBACK_SUFFIXES.any { name.endsWith(it) }
+    }
+
+    /** 权限失败时写进 installer.log 的 provider 诊断，不包含文件内容。 */
+    private fun providerSummary(context: Context, uri: Uri): String {
+        val authority = uri.authority?.takeIf { it.isNotBlank() } ?: return "authority=null"
+        val provider = runCatching {
+            context.packageManager.resolveContentProvider(authority, 0)
+        }.getOrNull()
+        return "authority=$authority provider=${provider?.name ?: "?"} " +
+            "exported=${provider?.exported} grantUriPermissions=${provider?.grantUriPermissions} " +
+            "readPermission=${provider?.readPermission ?: "-"}"
     }
 
     /**
@@ -245,7 +274,9 @@ object ApkStaging {
         val created = runCatching { target.createNewFile() }.getOrDefault(false)
         if (!created) return false
         val command = "content read --uri ${shellQuote(uri.toString())} > ${shellQuote(target.absolutePath)}"
-        val (ok, _) = RootShell.run(command, timeoutSec = 20)
+        // 安装包可能很大（例如游戏整包更新），给慢设备留出足够复制时间；
+        // 超时仍会中止，不会无限等待。
+        val (ok, _) = RootShell.run(command, timeoutSec = 120)
         // content 命令失败时也可能返回 0（错误打在输出里），所以以目标文件是否真的有字节为准。
         if (!ok || target.length() <= 0L) {
             target.delete()

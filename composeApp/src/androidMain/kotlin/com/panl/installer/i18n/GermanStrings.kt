@@ -115,6 +115,7 @@ internal val germanOverrides: Map<String, String> = mapOf(
     "安装完成" to "Installation fertig",
     "已删除安装包" to "APK gelöscht",
     "安装包未能删除（没有写入权限）" to "APK konnte nicht gelöscht werden (kein Schreibrecht)",
+    "安装包未能删除（文件类型不受支持或无法验证）" to "APK konnte nicht gelöscht werden (nicht unterstützter Typ oder konnte nicht überprüft werden)",
     "删除安装包" to "APK löschen",
     "完成" to "Fertig",
     "打开" to "Öffnen",

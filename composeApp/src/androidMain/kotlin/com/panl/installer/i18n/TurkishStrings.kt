@@ -115,6 +115,7 @@ internal val turkishOverrides: Map<String, String> = mapOf(
     "安装完成" to "Kurulum tamamlandı",
     "已删除安装包" to "APK silindi",
     "安装包未能删除（没有写入权限）" to "APK silinemedi (yazma izni yok)",
+    "安装包未能删除（文件类型不受支持或无法验证）" to "APK silinemedi (desteklenmeyen tür veya doğrulanamadı)",
     "删除安装包" to "APK'yı sil",
     "完成" to "Bitti",
     "打开" to "Aç",

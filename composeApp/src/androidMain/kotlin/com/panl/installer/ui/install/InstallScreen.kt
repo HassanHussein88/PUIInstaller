@@ -931,21 +931,30 @@ private fun SuccessResultDetails(
         } else if (state.deleteFailed) {
             Spacer(Modifier.height(if (landscape) 8.dp else 14.dp))
             Text(
-                tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)"),
+                if (state.deleteUnsupported) {
+                    tr(
+                        "安装包未能删除（文件类型不受支持或无法验证）",
+                        "Couldn't delete the APK (unsupported type or couldn't verify it)"
+                    )
+                } else {
+                    tr("安装包未能删除（没有写入权限）", "Couldn't delete the APK (no write permission)")
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
                 textAlign = TextAlign.Center
             )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                tr(
-                    "需要给安装器「所有文件访问权限」，或用 ROOT 删",
-                    "Grant \"All files access\" to the installer, or use ROOT"
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
+            if (!state.deleteUnsupported) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr(
+                        "需要给安装器「所有文件访问权限」，或用 ROOT 删",
+                        "Grant \"All files access\" to the installer, or use ROOT"
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
         } else if (controller.hasSourceFile()) {
             Spacer(Modifier.height(if (landscape) 4.dp else 8.dp))
             PuiButton(

@@ -115,6 +115,7 @@ internal val latinOverrides: Map<String, String> = mapOf(
     "安装完成" to "Installatio perfecta",
     "已删除安装包" to "APK deletum est",
     "安装包未能删除（没有写入权限）" to "APK deleri non potuit (ius scribendi deest)",
+    "安装包未能删除（文件类型不受支持或无法验证）" to "APK deleri non potuit (genus non probatum aut verificari non potuit)",
     "删除安装包" to "APK delere",
     "完成" to "Perfectum",
     "打开" to "Aperire",

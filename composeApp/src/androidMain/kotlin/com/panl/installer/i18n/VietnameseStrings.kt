@@ -115,6 +115,7 @@ internal val vietnameseOverrides: Map<String, String> = mapOf(
     "安装完成" to "Đã cài xong",
     "已删除安装包" to "Đã xóa APK",
     "安装包未能删除（没有写入权限）" to "Không xóa được APK (không có quyền ghi)",
+    "安装包未能删除（文件类型不受支持或无法验证）" to "Không xóa được APK (loại không được hỗ trợ hoặc không thể xác minh)",
     "删除安装包" to "Xóa APK",
     "完成" to "Xong",
     "打开" to "Mở",
